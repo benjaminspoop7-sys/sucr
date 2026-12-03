@@ -219,7 +219,11 @@
           <h1 id="view-title">All downloads</h1>
           <p class="stage-sub" id="view-sub">Every connection, every chunk, why it chose it.</p>
         </div>
-        <span class="summary" id="summary">0 active · 0 B/s</span>
+        <div class="stage-actions">
+          <button class="ghost" type="button" id="stage-clear-all" hidden
+                  title="Remove finished and stopped downloads from the list; files on disk are kept">Clear all</button>
+          <span class="summary" id="summary">0 active · 0 B/s</span>
+        </div>
       </header>
 
       <form class="add-bar" id="add-bar" hidden>

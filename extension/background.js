@@ -81,24 +81,35 @@ const onGoogle = (url) => {
 };
 
 if (api.webRequest && api.webRequest.onBeforeSendHeaders) {
-  api.webRequest.onBeforeSendHeaders.addListener(
-    (d) => {
-      const pick = (name) =>
-        (d.requestHeaders || []).find((h) => h.name.toLowerCase() === name)?.value;
-      const head = {
-        ua: pick('user-agent'),
-        cookie: pick('cookie'),
-        referer: pick('referer'),
-        at: Date.now(),
-      };
-      lastGoogle = head;
-      const id = rideId(d.url);
-      if (id) rideHeaders.set(id, head);
-    },
-    { urls: ['https://*.googlevideo.com/*'] },
-    // `extraHeaders` is what lets MV3 read Cookie/User-Agent off the live request.
-    ['requestHeaders', 'extraHeaders'],
-  );
+  const onSend = (d) => {
+    const pick = (name) =>
+      (d.requestHeaders || []).find((h) => h.name.toLowerCase() === name)?.value;
+    const head = {
+      ua: pick('user-agent'),
+      cookie: pick('cookie'),
+      referer: pick('referer'),
+      at: Date.now(),
+    };
+    lastGoogle = head;
+    const id = rideId(d.url);
+    if (id) rideHeaders.set(id, head);
+  };
+  // Chromium hides Cookie/User-Agent unless `extraHeaders` is asked for; Gecko
+  // both shows them in plain `requestHeaders` and rejects the enum value with a
+  // TypeError that would kill this whole worker at registration.
+  try {
+    api.webRequest.onBeforeSendHeaders.addListener(
+      onSend,
+      { urls: ['https://*.googlevideo.com/*'] },
+      ['requestHeaders', 'extraHeaders'],
+    );
+  } catch {
+    api.webRequest.onBeforeSendHeaders.addListener(
+      onSend,
+      { urls: ['https://*.googlevideo.com/*'] },
+      ['requestHeaders'],
+    );
+  }
 }
 
 // The saved identity for a link, if one is still fresh. A fresh per-`id` capture
@@ -422,15 +433,22 @@ async function take({ url, filename, referer, tabUrl, ua: pageUa, audioUrl }) {
 // The chip's route. A link Sucr can fetch itself is taken. A link it cannot —
 // usually a session cookie the browser holds and the app does not — is fetched
 // by the browser instead and the finished file is adopted, because the browser
-// is the one client that already has the page's credentials.
-async function offer({ url, filename, referer, tabUrl, tabId, ua }) {
+// is the one client that already has the page's credentials. A forced take
+// (Ctrl on an archive link) answers to nobody: not the site stand-down, not
+// the probe's browser fallback — Sucr takes the link or the toast says why.
+async function offer({ url, filename, referer, tabUrl, tabId, ua, force }) {
   if (!/^https?:/i.test(url || '')) {
     return { ok: false, body: { code: 'scheme', message: 'only http and https links can be captured' } };
   }
-  if (siteOff(url)) {
+  if (!force && siteOff(url)) {
     return { ok: false, body: { code: 'site-off', message: 'Sucr is standing down on this site' } };
   }
-  if (settings.mode === 'take') {
+  if (force || settings.mode === 'take') {
+    if (force) {
+      const out = await take({ url, filename, referer, tabUrl, ua });
+      if (out.ok) openPanel(tabId, out.body && out.body.id, baseName(filename), null, 'take', out.ride);
+      return out;
+    }
     const probe = await call('/probe', { url });
     // A probe the app could not answer at all says nothing about the link; only
     // a probe that ran and refused it moves the fetch to the browser.
@@ -1046,7 +1064,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse(out);
           break;
         }
-        const out = await offer({ url: msg.url, filename: msg.filename, referer: msg.referer, ua: msg.ua, tabUrl: sender.tab && sender.tab.url, tabId });
+        const out = await offer({ url: msg.url, filename: msg.filename, referer: msg.referer, ua: msg.ua, tabUrl: sender.tab && sender.tab.url, tabId, force: !!msg.force });
         sendResponse(out);
         break;
       }

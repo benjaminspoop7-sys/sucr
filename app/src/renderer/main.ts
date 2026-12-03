@@ -405,6 +405,7 @@ const emptyBodyEl = $<HTMLElement>('#empty-body');
 const viewTitleEl = $<HTMLElement>('#view-title');
 const viewSubEl = $<HTMLElement>('#view-sub');
 const summaryEl = $<HTMLElement>('#summary');
+const clearAllBtn = $<HTMLButtonElement>('#stage-clear-all');
 const detailEl = $<HTMLElement>('#detail');
 const sourceEl = $<HTMLElement>('#source');
 const scheduleEl = $<HTMLElement>('#schedule');
@@ -511,8 +512,15 @@ function visibleDownloads(): Download[] {
   );
 }
 
-/* --- rate sampling: one sample per refresh, shared by cards and status --- */
-const rates = new Map<number, { bytes: number; ts: number; bps: number }>();
+/* --- rate sampling: bytes moved over the last wall-clock second ---------- *
+ *  Refresh is event-driven, so dt between samples varies (150 ms at full
+ *  speed, seconds while stalled). An EMA over that dt made the number jitter
+ *  with the event spacing instead of the transfer; this keeps a short history
+ *  per download and always divides by the real 1 s window, so a stall shows 0
+ *  and a steady host shows a steady number. */
+const SPEED_WINDOW_MS = 1_000;
+type RateSample = { bytes: number; ts: number };
+const rates = new Map<number, { history: RateSample[]; bps: number }>();
 
 function sampleBps(d: Download): number {
   if (d.status !== 'downloading') {
@@ -520,17 +528,18 @@ function sampleBps(d: Download): number {
     return 0;
   }
   const now = performance.now();
-  const prev = rates.get(d.id);
-  if (!prev) {
-    rates.set(d.id, { bytes: d.verifiedBytes, ts: now, bps: 0 });
-    return 0;
-  }
-  const dt = (now - prev.ts) / 1000;
-  if (dt < 0.05) return prev.bps;
-  const instant = Math.max(0, (d.verifiedBytes - prev.bytes) / dt);
-  const bps = prev.bps === 0 ? instant : prev.bps * 0.7 + instant * 0.3;
-  rates.set(d.id, { bytes: d.verifiedBytes, ts: now, bps });
-  return bps;
+  let rec = rates.get(d.id);
+  if (!rec) rates.set(d.id, (rec = { history: [], bps: 0 }));
+  const series = rec.history;
+  const last = series[series.length - 1];
+  if (last && now - last.ts < 25) return rec.bps;
+  series.push({ bytes: d.verifiedBytes, ts: now });
+  const cutoff = now - SPEED_WINDOW_MS;
+  while (series.length > 2 && series[1]!.ts <= cutoff) series.shift();
+  const first = series[0]!;
+  const span = now - first.ts;
+  rec.bps = span > 0 ? (Math.max(0, d.verifiedBytes - first.bytes) * 1000) / span : 0;
+  return rec.bps;
 }
 
 function sampleAll(): { active: number; bps: number } {
@@ -710,8 +719,38 @@ function pctExact(d: Download): number {
   return d.status === 'finished' || d.status === 'verified' ? 100 : 0;
 }
 
+/** Every block has landed but the row still says downloading: the job is in
+ *  publish — coverage check, digest, rename. No bytes move in that window, so
+ *  a speed surface should name the phase instead of reading as a stall. */
+function stitching(d: Download): boolean {
+  return (
+    d.status === 'downloading' &&
+    d.totalBytes !== null &&
+    d.totalBytes > 0 &&
+    d.verifiedBytes >= d.totalBytes
+  );
+}
+
+/** How far the hash has read through the staged file, 0–100. */
+function stitchPct(d: Download): number | null {
+  const s = d.stitch;
+  if (!s || !s.total) return null;
+  return Math.max(0, Math.min(100, Math.floor((s.done / s.total) * 100)));
+}
+
+function stitchPhase(d: Download): string {
+  const phase = d.stitch?.phase;
+  if (phase === 'hashing') return 'hashing';
+  if (phase === 'finalising') return 'finalising';
+  return 'checking';
+}
+
 function etaOf(d: Download): string {
   if (d.status !== 'downloading' || !d.totalBytes) return '';
+  if (stitching(d)) {
+    const secs = d.stitch?.etaSecs;
+    return secs !== null && secs !== undefined && secs > 0.5 ? `ETA ${clockText(secs)}` : '';
+  }
   const bps = rateOf(d);
   if (bps <= 0) return '';
   const remaining = Math.max(0, d.totalBytes - d.verifiedBytes);
@@ -721,6 +760,10 @@ function etaOf(d: Download): string {
 function statusRate(d: Download): string {
   switch (d.status) {
     case 'downloading': {
+      if (stitching(d)) {
+        const pct = stitchPct(d);
+        return pct === null ? 'Stitching' : `Stitching ${pct}%`;
+      }
       const bps = rateOf(d);
       return bps > 0 ? formatRate(bps) : '—';
     }
@@ -1728,6 +1771,8 @@ function updateCounts(): void {
     else if (d.status === 'finished' || d.status === 'verified') counts['finished'] = (counts['finished'] ?? 0) + 1;
     else if (d.status === 'needs-attention') counts['attention'] = (counts['attention'] ?? 0) + 1;
   }
+  clearAllBtn.hidden =
+    isSystemView(currentView) || ((counts['finished'] ?? 0) + (counts['attention'] ?? 0)) === 0;
   for (const el of $$<HTMLElement>('[data-count]')) {
     const key = el.dataset['count'];
     if (key) el.textContent = String(counts[key] ?? 0);
@@ -2614,6 +2659,37 @@ async function clearFinished(): Promise<void> {
     ? 'Nothing finished to clear; files on disk are kept.'
     : `Cleared ${done.length} finished row${done.length === 1 ? '' : 's'}; files on disk are kept.`;
 }
+
+/** The stage-head Clear all: every terminal row at once — finished, verified and
+ *  stopped. Files on disk are kept; a row whose job would not retire inside the
+ *  wait stays put, and the count says so honestly. */
+async function clearInactive(): Promise<void> {
+  const done = library.filter((d) =>
+    d.status === 'finished' || d.status === 'verified' || d.status === 'needs-attention',
+  );
+  let cleared = 0;
+  for (const d of done) {
+    try {
+      const result = await sucr.download.remove(d.id, false);
+      if (result.removed) cleared += 1;
+    } catch {
+      // One stubborn row must not stop the sweep; it stays and stays counted.
+    }
+  }
+  if (selectedId !== null && done.some((d) => d.id === selectedId)) selectedId = null;
+  await refresh();
+  const label = clearAllBtn.textContent;
+  clearAllBtn.textContent = cleared === 0
+    ? 'Nothing cleared'
+    : `Cleared ${cleared}`;
+  window.setTimeout(() => {
+    clearAllBtn.textContent = label ?? 'Clear all';
+  }, 1600);
+}
+
+clearAllBtn.addEventListener('click', () => {
+  void clearInactive();
+});
 
 async function resetAllSettings(): Promise<void> {
   // The credential stores are not setting keys, and that is deliberate — a password
@@ -3682,11 +3758,19 @@ function updateOverview(d: Download): void {
   const value = document.createElement('div');
   value.className = 'ov-speed';
   const bps = rateOf(d);
-  value.textContent = d.status === 'downloading' ? (bps > 0 ? formatRate(bps) : '—') : '—';
-  if (d.status === 'downloading' && bps <= 0) {
+  const stitchP = stitching(d) ? stitchPct(d) : null;
+  value.textContent =
+    d.status === 'downloading' && stitchP !== null
+      ? `Stitching ${stitchP}%`
+      : d.status === 'downloading'
+        ? bps > 0
+          ? formatRate(bps)
+          : '—'
+        : '—';
+  if (d.status === 'downloading' && stitchP === null && bps <= 0) {
     value.append(document.createTextNode(' '));
     const small = document.createElement('small');
-    small.textContent = 'sampling';
+    small.textContent = stitching(d) ? 'stitching' : 'sampling';
     value.append(small);
   }
   speed.append(label, value);
@@ -3698,7 +3782,16 @@ function updateOverview(d: Download): void {
   let noteText = STATUS_LABEL[d.status] ?? d.status;
   let tone = 'muted';
   if (d.status === 'downloading') {
-    if (mapWatchId === d.id && inflight > 0) {
+    if (stitching(d)) {
+      // Every block has landed; the file is read back (hash) and named. The
+      // percent is the hash's own read position, the time its measured rate.
+      const pct = stitchPct(d);
+      const secs = d.stitch?.etaSecs;
+      const left =
+        secs !== null && secs !== undefined && secs > 0.5 ? ` · about ${clockText(secs)} left` : '';
+      noteText = `Stitching — ${stitchPhase(d)} the file${pct !== null ? ` · ${pct}%` : ''}${left}`;
+      tone = 'info';
+    } else if (mapWatchId === d.id && inflight > 0) {
       // The width the ramp is running and the attempts actually carrying bytes
       // are different numbers; said together they explain a straggler instead
       // of looking like a contradiction. A refusal halves the gate at once but
@@ -4134,6 +4227,22 @@ function formatEvent(kind: string, raw: unknown): { label: string; detail: strin
         label: 'Speed limit',
         detail: cap === null ? 'limit cleared' : `capped at ${formatBytes(cap)}/s`,
         tone: cap === null ? 'muted' : 'info',
+      };
+    }
+    case 'route-excluded':
+      return {
+        label: 'Device left out',
+        detail: `${asList(p['dropped']).length} of ${asList(p['dropped']).length + asList(p['kept']).length} devices could not reach this host — ${asList(p['kept']).join(', ') || 'the rest'} carried it`,
+        tooltip: `left out: ${asList(p['dropped']).join(', ') || '?'}`,
+        tone: 'warn',
+      };
+    case 'route-cooled': {
+      const secs = asNumber(p['waitSecs']);
+      const streams = asNumber(p['streams']);
+      return {
+        label: 'Device out',
+        detail: `${asText(p['route']) ?? 'a device'} answered HTTP ${asNumber(p['status']) ?? '?'} — sitting out ${secs ?? '?'}s while the bond keeps ${streams ?? '?'} streams`,
+        tone: 'warn',
       };
     }
     case 'throttled': {

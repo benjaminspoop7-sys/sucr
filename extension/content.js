@@ -1,15 +1,12 @@
-// The in-page affordances: a chip over any downloadable link or media, a
-// grabber over playing video, and the file info panel that answers a capture.
-// Alt is the prevent key: held Alt means the browser keeps the file. Nothing is read from the page; each affordance carries one URL and
-// one referer, both of which the page already knows.
+// The in-page affordances: a grabber over playing video and the file info panel
+// that answers a capture. Downloads are taken silently in the background; there
+// is no per-link button. Ctrl + click on an archive link forces a take, and Alt
+// is the prevent key: held Alt means the browser keeps the file. Nothing is read
+// from the page; each affordance carries one URL and one referer, both of which
+// the page already knows.
 (() => {
   if (window.__sucrChip) return;
   window.__sucrChip = true;
-
-  const KIND_LINK = 'link';
-  const KIND_MEDIA = 'media';
-  const DWELL_MEDIA = 260;
-  const DWELL_LINK = 0;
 
   const api = typeof browser !== 'undefined' ? browser : chrome;
 
@@ -57,7 +54,7 @@
 
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(`
-    .chip, .toast {
+    .toast {
       position: fixed;
       display: none;
       align-items: center;
@@ -72,17 +69,6 @@
       opacity: 0;
       transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1), background 80ms linear;
     }
-    .chip {
-      background: #1A73E8;
-      color: #FFFFFF;
-      cursor: pointer;
-      user-select: none;
-      transform: translateY(-2px);
-      transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1),
-                  transform 120ms cubic-bezier(0.2, 0, 0, 1),
-                  background 80ms linear;
-      pointer-events: auto;
-    }
     .toast {
       background: #202124;
       color: #FFFFFF;
@@ -94,11 +80,7 @@
     }
     [data-shown] { display: inline-flex; }
     [data-in] { opacity: 1; }
-    .chip[data-in] { transform: translateY(0); }
     .toast[data-bad] { background: #A31515; }
-    .chip:hover { background: #1765CC; }
-    .chip:active { background: #1357B4; }
-    .chip svg { width: 12px; height: 12px; flex: none; }
     .vbtn {
       position: fixed;
       display: none;
@@ -236,8 +218,7 @@
     .panel[data-dark][data-bad] .p-meta { color: #F28B82; }
     .panel[data-bad] .p-bar { background: #A31515; }
     @media (prefers-reduced-motion: reduce) {
-      .chip, .toast { transition: none; }
-      .chip { transform: none; }
+      .toast { transition: none; }
       .p-bar { transition: none; }
       .p-bar[data-ind] { animation: none; width: 100%; }
     }
@@ -245,12 +226,6 @@
   shadow.adoptedStyleSheets = [sheet];
 
   const DOWN = '<svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3 5.5 6 8.5l3-3M2 10.5h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-  const chip = document.createElement('div');
-  chip.className = 'chip';
-  chip.setAttribute('role', 'button');
-  chip.innerHTML = DOWN + '<span></span>';
-  const chipText = chip.lastElementChild;
 
   const toast = document.createElement('div');
   toast.className = 'toast';
@@ -309,25 +284,22 @@
   pActions.append(pOpen, pClose);
   panel.append(pName, pMeta, pTrack, pActions);
 
-  shadow.append(chip, toast, vbtn, vlist, panel);
+  shadow.append(toast, vbtn, vlist, panel);
 
-  let target = null;
-  let kind = null;
-  let url = null;
-  let dwell = 0;
-  let hideTimer = 0;
   let sayTimer = 0;
   let sayAnchor = null;
   let enabled = true;
-  let lastX = 0;
-  let lastY = 0;
+  let enabledGlobal = true;
+  let siteEnabled = true;
   let vEl = null;
   let panelTimer = 0;
 
   function applyStored(v) {
     const sites = v && v.sites && typeof v.sites === 'object' ? v.sites : {};
-    enabled = (!v || v.enabled !== false) && sites[location.host] !== false;
-    if (!enabled) { reset(); hideVideo(); hidePanel(false); }
+    enabledGlobal = (!v || v.enabled !== false);
+    siteEnabled = sites[location.host] !== false;
+    enabled = enabledGlobal && siteEnabled;
+    if (!enabled) { hideVideo(); hidePanel(false); }
   }
   api.storage.local.get(['enabled', 'sites']).then(applyStored, () => {});
   api.storage.onChanged.addListener((changes, area) => {
@@ -346,30 +318,6 @@
     }
   }
 
-  function mediaUrl(el) {
-    const src = el.currentSrc || el.src;
-    return src ? absolute(src) : null;
-  }
-
-  // The hovered thing, or null. A link wins over the picture inside it: the
-  // page made that picture the link's affordance.
-  function find(at) {
-    if (!at || at.nodeType !== 1 || at === host) return null;
-    const link = at.closest && at.closest('a[href]');
-    if (link) {
-      const href = absolute(link.getAttribute('href'));
-      return href ? { el: link, kind: KIND_LINK, url: href } : null;
-    }
-    const media = at.closest && at.closest('img, video, audio');
-    if (!media) return null;
-    const r = media.getBoundingClientRect();
-    // Tracking pixels and icons are not files anyone wants; 64x40 is the
-    // smallest thing that reads as a picture on screen.
-    if (r.width < 64 || r.height < 40) return null;
-    const src = mediaUrl(media);
-    return src ? { el: media, kind: KIND_MEDIA, url: src } : null;
-  }
-
   function place(rect, node) {
     if (!rect.width && !rect.height) return false;
     const vw = document.documentElement.clientWidth;
@@ -384,73 +332,9 @@
     return true;
   }
 
-  function showChip() {
-    if (!enabled || !target || !url) return;
-    // On a page with a real video player, the grabber is the only affordance
-    // the user asked for and it appears only once a video plays. The generic
-    // chip must never compete with it or pop before the video loads.
-    if (hasPlayer()) return;
-    chipText.textContent = kind === KIND_MEDIA ? 'Download media with Sucr' : 'Download with Sucr';
-    if (!place(target.getBoundingClientRect(), chip)) return;
-    requestAnimationFrame(() => chip.setAttribute('data-in', ''));
-  }
-
-  function hideChip() {
-    chip.removeAttribute('data-in');
-    chip.removeAttribute('data-shown');
-  }
-
-  function reset() {
-    clearTimeout(dwell);
-    clearTimeout(hideTimer);
-    target = null;
-    kind = null;
-    url = null;
-    hideChip();
-  }
-
-  function enter(hit) {
-    clearTimeout(dwell);
-    clearTimeout(hideTimer);
-    if (!hit) {
-      // Leaving the item is not an immediate dismissal: the pointer travels
-      // from the link to the chip that sits just under it.
-      hideTimer = setTimeout(() => { target = null; hideChip(); }, 140);
-      return;
-    }
-    const same = target === hit.el && url === hit.url;
-    target = hit.el;
-    kind = hit.kind;
-    url = hit.url;
-    if (same && chip.hasAttribute('data-shown')) return;
-    hideChip();
-    dwell = setTimeout(showChip, kind === KIND_LINK ? DWELL_LINK : DWELL_MEDIA);
-  }
-
-  function hoveringChip(node) {
-    // Events inside a shadow root are retargeted to its host, so the host is
-    // the identity the page-level listeners actually see.
-    return !!node && (node === host || node === chip || chip.contains(node));
-  }
-
-  document.addEventListener('pointerover', (e) => {
-    if (!enabled || hoveringChip(e.target)) return;
-    enter(find(e.target));
-  }, true);
-
-  document.addEventListener('pointerout', (e) => {
-    if (!enabled || hoveringChip(e.target) || hoveringChip(e.relatedTarget)) {
-      clearTimeout(hideTimer);
-      return;
-    }
-    enter(find(e.relatedTarget));
-  }, true);
-
-  addEventListener('pointermove', (e) => { lastX = e.clientX; lastY = e.clientY; }, { capture: true, passive: true });
-  addEventListener('scroll', () => { reset(); placeVideo(); }, { capture: true, passive: true });
+  addEventListener('scroll', () => { placeVideo(); }, { capture: true, passive: true });
   addEventListener('blur', () => {
     api.runtime.sendMessage({ op: 'keys', alt: false }).catch(() => {});
-    reset();
     // Losing focus is not the video ending: hide the button but keep tracking
     // the element, so refocusing the tab brings the grabber back.
     vbtn.removeAttribute('data-shown');
@@ -471,32 +355,43 @@
   // Attribute the click that caused a download, so the verdict and the file
   // info panel land in the tab that asked. The click itself is never touched:
   // a normal click downloads normally, and the background decides who takes it.
+  // The exception is the force key: Ctrl + left click on an archive link takes
+  // the href straight from the link and keeps the browser out of it — no
+  // navigation, no download of its own, no reliance on the site ever
+  // triggering one. It answers to the global toggle only, not the per-site
+  // stand-down, because the click itself is the user's override. Alt stays the
+  // opposite gesture: the browser keeps the file.
+  const ARCHIVE_EXT = /\.(iso|img|zip|rar|7z|tar|gz|xz|zst|bz2|bz|tgz|tbz2|txz|cab)$/i;
+  function archiveHref(href) {
+    try {
+      return ARCHIVE_EXT.test(new URL(href).pathname);
+    } catch {
+      return false;
+    }
+  }
+
   addEventListener('click', (e) => {
-    if (!enabled) return;
+    if (!enabled && !enabledGlobal) return;
     const link = e.target && e.target.closest && e.target.closest('a[href]');
     if (!link) return;
     const href = absolute(link.getAttribute('href'));
-    if (href) api.runtime.sendMessage({ op: 'page-click', url: href, alt: !!e.altKey }).catch(() => {});
+    if (!href) return;
+    if (e.button === 0 && e.ctrlKey && !e.altKey && archiveHref(href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      take(href, link, undefined, true);
+      return;
+    }
+    api.runtime.sendMessage({ op: 'page-click', url: href, alt: !!e.altKey }).catch(() => {});
   }, true);
 
-  chip.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (url) take(url, target);
-  });
-  chip.addEventListener('pointerover', () => clearTimeout(hideTimer));
-  chip.addEventListener('pointerout', () => {
-    hideTimer = setTimeout(reset, 140);
-  });
-
-  async function take(u, el, fname) {
-    if (!enabled || !u) return;
-    const anchor = el || target;
+  async function take(u, el, fname, force) {
+    if (!u || (!enabled && !force)) return;
+    const anchor = el;
     sayAnchor = anchor;
-    hideChip();
     let out = null;
     try {
-      out = await api.runtime.sendMessage({ op: 'take', url: u, filename: fname || nameOf(u), referer: location.href, ua: navigator.userAgent });
+      out = await api.runtime.sendMessage({ op: 'take', url: u, filename: fname || nameOf(u), referer: location.href, ua: navigator.userAgent, force: !!force });
     } catch {
       out = null;
     }
@@ -861,17 +756,6 @@
     vRect = null;
     vbtn.removeAttribute('data-shown');
     hideVideoList();
-  }
-
-  // A video player is any visible <video> big enough to be a player, not a
-  // background sliver. Its presence is what retires the generic chip on a
-  // video page, so the grabber stays the single affordance.
-  function hasPlayer() {
-    for (const v of document.querySelectorAll('video')) {
-      const r = v.getBoundingClientRect();
-      if (r.width >= 64 && r.height >= 40) return true;
-    }
-    return false;
   }
 
   function showVideo(el) {

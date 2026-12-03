@@ -578,6 +578,14 @@ fn download_list(state: &AppState, filter: Option<&str>) -> Result<Value, String
             _ => None,
         }
     };
+    // Publish progress for a row whose bytes are all in: "Stitching 43% · ETA"
+    // instead of a silent label for as long as the hash takes.
+    let stitch = |id: i64, status: &str| -> Option<Value> {
+        if status != "downloading" {
+            return None;
+        }
+        serde_json::to_value(state.engine.live(id)?.stitch()?).ok()
+    };
     let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
         let id: i64 = r.get(0)?;
         let status: String = r.get(4)?;
@@ -585,6 +593,7 @@ fn download_list(state: &AppState, filter: Option<&str>) -> Result<Value, String
         let filename: String = r.get(7)?;
         let live = live_width(id, &status);
         let ended = ended_width(&status, r.get::<_, Option<i64>>(25)?);
+        let stitch_row = stitch(id, &status);
         Ok(json!({
             "id": id,
             "url": r.get::<_, String>(1)?,
@@ -618,6 +627,7 @@ fn download_list(state: &AppState, filter: Option<&str>) -> Result<Value, String
                 .filter(|s| *s > 0).unwrap_or(band.ceiling as i64),
             "streamsLive": live,
             "streamsFinal": ended,
+            "stitch": stitch_row,
         }))
     };
 
@@ -671,6 +681,14 @@ fn download_get(state: &AppState, id: i64) -> Result<Value, String> {
             _ => None,
         }
     };
+    // Publish progress for a row whose bytes are all in: "Stitching 43% · ETA"
+    // instead of a silent label for as long as the hash takes.
+    let stitch = |id: i64, status: &str| -> Option<Value> {
+        if status != "downloading" {
+            return None;
+        }
+        serde_json::to_value(state.engine.live(id)?.stitch()?).ok()
+    };
     let row = db
         .query_row(
             "SELECT id, url, final_url, method, status, category_id, folder, filename, \
@@ -685,6 +703,7 @@ fn download_get(state: &AppState, id: i64) -> Result<Value, String> {
                 let filename: String = r.get(7)?;
                 let live = live_width(id, &status);
                 let ended = ended_width(&status, r.get::<_, Option<i64>>(25)?);
+                let stitch_row = stitch(id, &status);
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "url": r.get::<_, String>(1)?,
@@ -718,6 +737,7 @@ fn download_get(state: &AppState, id: i64) -> Result<Value, String> {
                         .filter(|s| *s > 0).unwrap_or(band.ceiling as i64),
                     "streamsLive": live,
                     "streamsFinal": ended,
+                    "stitch": stitch_row,
                 }))
             },
         )
@@ -966,7 +986,10 @@ pub(crate) fn spawn_job(
         networks: std::sync::Arc::clone(networks),
         routes,
         policy,
-        ramp: job::RampTuning::default(),
+        ramp: job::RampTuning {
+            preempt: job::Preempt::from_env(),
+            ..Default::default()
+        },
     };
     let registry = std::sync::Arc::clone(engine);
     let pump_app = app.clone();

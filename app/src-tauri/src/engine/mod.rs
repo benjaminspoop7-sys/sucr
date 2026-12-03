@@ -659,7 +659,19 @@ pub fn is_algo(algo: &str) -> bool {
 /// Hex digest of a file. Read in 1 MiB pieces so a multi-gigabyte download
 /// does not need to fit in memory.
 pub fn file_digest(path: &Path, algo: &str) -> io::Result<String> {
+    file_digest_reporting(path, algo, |_, _| {})
+}
+
+/// Same digest, with a callback after every 1 MiB read so a hash that takes
+/// minutes can say how far along it is.
+pub fn file_digest_reporting(
+    path: &Path,
+    algo: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> io::Result<String> {
     let mut file = File::open(path)?;
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut done = 0u64;
     let mut buf = vec![0u8; 1024 * 1024];
     macro_rules! digest {
         ($hasher:ty) => {{
@@ -670,6 +682,8 @@ pub fn file_digest(path: &Path, algo: &str) -> io::Result<String> {
                     break;
                 }
                 hasher.update(&buf[..n]);
+                done += n as u64;
+                progress(done, total);
             }
             hasher
                 .finalize()
@@ -693,6 +707,26 @@ pub fn file_digest(path: &Path, algo: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_progress_walks_the_file_to_its_length() {
+        let dir = std::env::temp_dir().join("sucr-digest-progress-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bytes.bin");
+        let size = 3 * 1024 * 1024 + 5;
+        std::fs::write(&path, vec![7u8; size]).unwrap();
+        let mut seen = Vec::new();
+        let digest =
+            file_digest_reporting(&path, "sha256", |done, total| seen.push((done, total))).unwrap();
+        assert_eq!(digest, file_digest(&path, "sha256").unwrap());
+        assert_eq!(
+            seen.last().copied(),
+            Some((size as u64, size as u64)),
+            "the last report is the whole file"
+        );
+        assert!(seen.len() >= 4, "one report per MiB read: {seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn content_range_parses_both_forms() {

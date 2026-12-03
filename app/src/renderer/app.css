@@ -778,6 +778,11 @@ body[data-engine="live"] .nic-state i {
 
 .stage-sub { margin: 3px 0 0; font-size: 11.5px; color: var(--text-2); }
 
+.stage-actions {
+  flex: none;
+  display: flex; align-items: center; gap: var(--s-2);
+}
+
 .summary {
   flex: none;
   padding: 4px 10px;

@@ -63,6 +63,27 @@ pub struct LiveDelta {
     pub attempts: Vec<LiveAttempt>,
 }
 
+/// Publish-phase progress: every block already landed, the file being checked
+/// and renamed. `done` is bytes hashed so far, which is what a percent and a
+/// remaining-time estimate can be made from.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StitchProgress {
+    pub phase: String,
+    pub done: u64,
+    pub total: u64,
+    pub bps: f64,
+    pub eta_secs: Option<f64>,
+}
+
+#[derive(Clone)]
+struct Stitch {
+    phase: String,
+    done: u64,
+    total: u64,
+    started_ms: u64,
+}
+
 #[derive(Default)]
 struct Dirty {
     blocks: BTreeSet<usize>,
@@ -79,6 +100,7 @@ pub struct Live {
     streams: AtomicUsize,
     state: Mutex<LiveState>,
     dirty: Mutex<Dirty>,
+    stitch: Mutex<Option<Stitch>>,
 }
 
 impl Live {
@@ -110,6 +132,58 @@ impl Live {
 
     pub fn snapshot(&self) -> Option<LiveState> {
         self.state.lock().ok().map(|s| s.clone())
+    }
+
+    /// The publish phase has begun: `phase` names the step, `total` the bytes
+    /// it may have to read. Resets the clock the rate is measured from.
+    pub fn begin_stitch(&self, phase: &str, total: u64) {
+        if let Ok(mut s) = self.stitch.lock() {
+            *s = Some(Stitch {
+                phase: phase.to_string(),
+                done: 0,
+                total,
+                started_ms: now_ms(),
+            });
+            self.rev.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Bytes processed so far in the current phase.
+    pub fn advance_stitch(&self, phase: &str, done: u64) {
+        if let Ok(mut s) = self.stitch.lock() {
+            if let Some(st) = s.as_mut() {
+                st.phase = phase.to_string();
+                st.done = done;
+                self.rev.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn finish_stitch(&self) {
+        if let Ok(mut s) = self.stitch.lock() {
+            if s.take().is_some() {
+                self.rev.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn stitch(&self) -> Option<StitchProgress> {
+        let s = self.stitch.lock().ok()?.clone()?;
+        let elapsed = now_ms().saturating_sub(s.started_ms) as f64 / 1000.0;
+        let bps = if elapsed > 0.25 && s.done > 0 {
+            s.done as f64 / elapsed
+        } else {
+            0.0
+        };
+        let remaining = s.total.saturating_sub(s.done) as f64;
+        let eta_secs = (bps > 0.0 && remaining > 0.0).then(|| remaining / bps);
+        Some(StitchProgress {
+            phase: s.phase,
+            done: s.done,
+            total: s.total,
+            bps,
+            eta_secs,
+        })
     }
 
     pub fn set_plan(&self, block_size: u64, total: u64, blocks: Vec<LiveBlock>) {
@@ -371,6 +445,19 @@ mod tests {
             delta.blocks[0].network_id, "n2",
             "the stripe is the device that took the block, not whatever was enumerated last"
         );
+    }
+
+    #[test]
+    fn stitch_progress_carries_its_percent_and_is_cleared_after_publish() {
+        let live = Live::new();
+        live.begin_stitch("hashing", 10_000);
+        live.advance_stitch("hashing", 4_000);
+        let s = live.stitch().expect("stitch shown while it runs");
+        assert_eq!(s.phase, "hashing");
+        assert_eq!(s.done, 4_000);
+        assert_eq!(s.total, 10_000);
+        live.finish_stitch();
+        assert!(live.stitch().is_none(), "no percent outlives the publish");
     }
 
     #[test]

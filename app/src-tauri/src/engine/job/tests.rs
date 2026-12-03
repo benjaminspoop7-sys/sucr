@@ -688,6 +688,209 @@ fn a_bond_that_cannot_reach_the_host_finishes_on_the_default_route() {
     assert_eq!(anywhere, 0, "no adapter is credited with the escape's bytes");
 }
 
+/// A bond with one dead device and one live one must not keep feeding blocks to
+/// the dead half: the probe asks both, the dead one is left out, and the live
+/// device carries every byte. This is the two-tethering-device case — a phone
+/// whose tethering is on but whose upstream is gone still enumerates as an
+/// enabled adapter with a routable address.
+#[test]
+fn a_bond_leaves_out_a_device_that_cannot_reach_the_host() {
+    let size = 512 * 1024;
+    let chaos = Chaos::start(size);
+    let fx = Fixture::new("drop-dead", &chaos.url(""), Some(128 * 1024), Some(4));
+
+    let dead =
+        crate::db::note_network(&fx.conn, "AA:BB:CC:00:01:01", "Dead phone", "ethernet", true)
+            .unwrap();
+    let live_net =
+        crate::db::note_network(&fx.conn, "AA:BB:CC:00:01:02", "Live phone", "ethernet", true)
+            .unwrap();
+    let route = |id: i64, color: &str, label: &str, ip: &str| super::Route {
+        network_id: Some(id),
+        color: color.to_string(),
+        label: label.to_string(),
+        bind: Some(ip.parse().unwrap()),
+    };
+
+    let ctx = RunContext {
+        routes: vec![
+            // The dead device first: this is the order that used to leave it in
+            // the pool, because the probe stopped at the first route that
+            // answered and never learned the other half was dead.
+            route(dead.id, "n1", "Dead phone", "192.0.2.2"),
+            route(live_net.id, "n2", "Live phone", "127.0.0.2"),
+        ],
+        ..fx.ctx()
+    };
+
+    run(ctx, fx.id, Arc::new(AtomicU8::new(RUN))).expect("the live device carries it");
+
+    assert_eq!(fx.status(), "finished");
+    assert_eq!(fx.published(), body(size));
+    assert!(
+        fx.history().iter().any(|k| k == "route-excluded"),
+        "the log has to say a device was left out: {:?}",
+        fx.history()
+    );
+    assert!(
+        !fx.history().iter().any(|k| k == "bond-fallback"),
+        "one device that answers is still a bond"
+    );
+
+    let devices: Vec<i64> = {
+        let mut stmt = fx
+            .conn
+            .prepare(
+                "SELECT DISTINCT network_id FROM block_attempts \
+                 WHERE download_id = ?1 ORDER BY network_id",
+            )
+            .unwrap();
+        stmt.query_map([fx.id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        devices,
+        vec![live_net.id],
+        "no block is pointed at a device that already failed the probe"
+    );
+}
+
+/// One device rate-limited on its own address is that device's answer, not the
+/// bond's: it sits out and the other device keeps the width. Before this, one
+/// per-IP 429 halved every stream the job had, so a two-tethering-device run
+/// wobbled between halving and creeping back.
+#[test]
+fn a_rate_limit_on_one_device_does_not_narrow_the_bond() {
+    let size = 4 * 1024 * 1024;
+    let chaos = Chaos::start(size);
+    let fx = Fixture::new(
+        "per-device-429",
+        &chaos.url("?throttlefrom=127.0.0.2"),
+        Some(1024 * 1024),
+        Some(4),
+    );
+
+    let limited =
+        crate::db::note_network(&fx.conn, "AA:BB:CC:00:02:01", "Limited", "ethernet", true).unwrap();
+    let open_net =
+        crate::db::note_network(&fx.conn, "AA:BB:CC:00:02:02", "Open", "ethernet", true).unwrap();
+    let route = |id: i64, color: &str, label: &str, ip: &str| super::Route {
+        network_id: Some(id),
+        color: color.to_string(),
+        label: label.to_string(),
+        bind: Some(ip.parse().unwrap()),
+    };
+
+    let ctx = RunContext {
+        routes: vec![
+            route(open_net.id, "n1", "Open", "127.0.0.1"),
+            route(limited.id, "n2", "Limited", "127.0.0.2"),
+        ],
+        ..fx.ctx()
+    };
+
+    run(ctx, fx.id, Arc::new(AtomicU8::new(RUN))).expect("the open device carries it");
+
+    assert_eq!(fx.status(), "finished");
+    assert_eq!(fx.published(), body(size));
+    assert!(
+        fx.history().iter().any(|k| k == "route-cooled"),
+        "the log has to say which device stood aside: {:?}",
+        fx.history()
+    );
+    assert!(
+        !fx.history().iter().any(|k| k == "throttled"),
+        "a refusal one device answered for itself must not narrow the bond: {:?}",
+        fx.history()
+    );
+    assert_eq!(
+        fx.num_column("streams_final"),
+        Some(4),
+        "the width never moved while one device was rate-limited"
+    );
+}
+
+/// A connection whose first seconds move almost nothing is a bad draw from the
+/// host's per-connection allowance; the worker cuts it and re-rolls on a fresh
+/// socket, keeping the bytes already written. The 2026-12-03 part runs measured
+/// attempts at 5.6 MiB/s next to attempts at 0.36 MiB/s.
+#[test]
+fn a_slow_connection_is_cut_and_re_rolled() {
+    let size = 1024 * 1024;
+    let chaos = Chaos::start(size);
+    // Every third real request is paced at 200 KB/s; the rest run free, so a
+    // re-roll can draw a fast connection.
+    let fx = Fixture::new(
+        "preempt",
+        &chaos.url("?bps=200000&bpsmod=3"),
+        Some(256 * 1024),
+        Some(4),
+    );
+    let ctx = RunContext {
+        ramp: RampTuning {
+            preempt: super::Preempt {
+                after_ms: 200,
+                under_bytes: 128 * 1024,
+            },
+            ..fast_ramp()
+        },
+        ..fx.ctx()
+    };
+
+    run(ctx, fx.id, Arc::new(AtomicU8::new(RUN))).expect("the re-rolls carry the job");
+
+    assert_eq!(fx.status(), "finished");
+    assert_eq!(fx.published(), body(size));
+    let count = |state: &str| -> i64 {
+        fx.conn
+            .query_row(
+                "SELECT count(*) FROM block_attempts WHERE download_id = ?1 AND state = ?2",
+                params![fx.id, state],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(
+        count("preempted") > 0,
+        "a connection under 128 KiB in 200 ms is cut: {:?}",
+        fx.history()
+    );
+    let moved: i64 = fx
+        .conn
+        .query_row(
+            "SELECT max(bytes) FROM block_attempts \
+             WHERE download_id = ?1 AND state = 'preempted'",
+            [fx.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        moved < 256 * 1024,
+        "a cut keeps its partial bytes but stops short of the whole block"
+    );
+}
+
+#[test]
+fn the_slow_cut_waits_out_its_window_and_the_block_tail() {
+    let cfg = super::Preempt {
+        after_ms: 6_000,
+        under_bytes: 3 << 20,
+    };
+    assert!(super::preempt_due(cfg, 6_000, 1 << 20, 8 << 20));
+    assert!(!super::preempt_due(cfg, 5_999, 0, 8 << 20), "too young to judge");
+    assert!(!super::preempt_due(cfg, 9_000, 3 << 20, 8 << 20), "moving enough");
+    assert!(
+        !super::preempt_due(cfg, 9_000, 0, 2 << 20),
+        "re-rolling the last megabytes buys less than the handshake"
+    );
+    assert!(
+        !super::preempt_due(super::Preempt::default(), 60_000, 0, 8 << 20),
+        "off is off"
+    );
+}
+
 #[test]
 fn attempts_left_active_by_a_killed_process_are_closed() {
     let size = 256 * 1024;
@@ -972,14 +1175,14 @@ fn a_job_with_no_allowances_gets_the_route_its_policy_asked_for() {
             for attempt in 0..3u32 {
                 let wanted = policy.route_for(worker, attempt, 3);
                 assert_eq!(
-                    super::open_route(wanted, 3, false, &nets, &networks),
+                    super::open_route(wanted, 3, false, &nets, &networks, &[]),
                     Some(wanted),
                     "{policy:?} worker {worker} attempt {attempt}"
                 );
                 if policy.hedges() {
                     let second = policy.secondary_route_for(worker, attempt, 3);
                     assert_eq!(
-                        super::open_route(second, 3, true, &nets, &networks),
+                        super::open_route(second, 3, true, &nets, &networks, &[]),
                         Some(second),
                         "{policy:?} worker {worker} attempt {attempt} (hedge)"
                     );
@@ -998,17 +1201,17 @@ fn an_adapter_out_of_bytes_yields_its_next_block_to_the_route_beside_it() {
     ]);
 
     assert_eq!(
-        super::open_route(0, 3, false, &nets, &networks),
+        super::open_route(0, 3, false, &nets, &networks, &[]),
         Some(1),
         "a spent route hands the block to the next one the policy may use"
     );
     assert_eq!(
-        super::open_route(2, 3, false, &nets, &networks),
+        super::open_route(2, 3, false, &nets, &networks, &[]),
         Some(1),
         "the scan wraps, so a spent tail still reaches the open head"
     );
     assert_eq!(
-        super::open_route(1, 3, false, &nets, &networks),
+        super::open_route(1, 3, false, &nets, &networks, &[]),
         Some(1),
         "an open route keeps the block it was already given"
     );
@@ -1022,14 +1225,14 @@ fn a_hedge_never_races_onto_the_primary_that_went_quiet() {
     let nets = vec![Some(1), Some(2), Some(3)];
     let networks = scope_map(&[(2, spent_scope(1024)), (3, spent_scope(1024))]);
     assert_eq!(
-        super::open_route(1, 3, true, &nets, &networks),
+        super::open_route(1, 3, true, &nets, &networks, &[]),
         None,
         "route 0 being free is no reason to hedge onto it"
     );
 
     let networks = scope_map(&[(1, spent_scope(1024)), (2, spent_scope(1024))]);
     assert_eq!(
-        super::open_route(1, 3, true, &nets, &networks),
+        super::open_route(1, 3, true, &nets, &networks, &[]),
         Some(2),
         "the wrap stays inside the band"
     );
@@ -1037,10 +1240,46 @@ fn a_hedge_never_races_onto_the_primary_that_went_quiet() {
     // With one route there is no primary to avoid, so the band is the whole band.
     let networks = scope_map(&[]);
     assert_eq!(
-        super::open_route(0, 1, true, &[Some(1)], &networks),
+        super::open_route(0, 1, true, &[Some(1)], &networks, &[]),
         Some(0),
         "a lone route hedges on itself rather than answering nothing"
     );
+}
+
+#[test]
+fn a_cooling_route_takes_no_new_claim_until_it_is_back() {
+    let nets = [Some(1), Some(2)];
+    let networks = scope_map(&[]);
+    // The route the policy wanted is cooling: the block goes to the one that is
+    // answering rather than opening a socket we know will be refused.
+    assert_eq!(
+        super::open_route(0, 2, false, &nets, &networks, &[true, false]),
+        Some(1),
+    );
+    // A hedge never lands on the cooling secondary either.
+    assert_eq!(
+        super::open_route(1, 2, true, &nets, &networks, &[false, true]),
+        None,
+    );
+    // With every route cooling the claim waits: no route is open.
+    assert_eq!(
+        super::open_route(0, 2, false, &nets, &networks, &[true, true]),
+        None,
+    );
+}
+
+#[test]
+fn a_route_cooldown_lifts_when_its_clock_runs_out() {
+    let health = super::RouteHealth::new(2);
+    health.cool(1, 1_500);
+    assert!(!health.cooling(0, 900));
+    assert!(health.cooling(1, 900), "still out at 0.9 s");
+    assert!(health.cooling(1, 1_499));
+    assert!(!health.cooling(1, 1_500), "back once the deadline passes");
+    // A second refusal extends the same device's sideline, never shortens it.
+    health.cool(1, 2_000);
+    health.cool(1, 1_000);
+    assert!(health.cooling(1, 1_999));
 }
 
 #[test]
@@ -1058,14 +1297,14 @@ fn bytes_no_adapter_can_be_credited_for_charge_no_allowance() {
         "an unattributed route is never spent"
     );
     assert_eq!(
-        super::open_route(0, 1, false, &[None], &networks),
+        super::open_route(0, 1, false, &[None], &networks, &[]),
         Some(0),
         "the one unbound route on the machine keeps its blocks"
     );
 
     let networks = scope_map(&[(1, spent_scope(1024)), (2, spent_scope(1024))]);
     assert_eq!(
-        super::open_route(1, 3, false, &[None, Some(1), Some(2)], &networks),
+        super::open_route(1, 3, false, &[None, Some(1), Some(2)], &networks, &[]),
         Some(0),
         "the unbound route inherits the bytes the spent adapters refused"
     );
@@ -1083,19 +1322,19 @@ fn every_route_being_out_of_bytes_waits_and_a_raised_allowance_re_admits_it() {
     let networks = scope_map(&[(1, Arc::clone(&first)), (2, Arc::clone(&second))]);
 
     assert_eq!(
-        super::open_route(0, 2, false, &nets, &networks),
+        super::open_route(0, 2, false, &nets, &networks, &[]),
         None,
         "no route is open, so the claim waits"
     );
 
     first.set_allowance(first.used() + 1024 * 1024, super::NetScope::MONTH);
     assert_eq!(
-        super::open_route(0, 2, false, &nets, &networks),
+        super::open_route(0, 2, false, &nets, &networks, &[]),
         Some(0),
         "raising the ceiling is the whole of re-admission"
     );
     assert_eq!(
-        super::open_route(1, 2, false, &nets, &networks),
+        super::open_route(1, 2, false, &nets, &networks, &[]),
         Some(0),
         "the adapter still out of bytes stays out"
     );
@@ -1103,7 +1342,7 @@ fn every_route_being_out_of_bytes_waits_and_a_raised_allowance_re_admits_it() {
     // A window that rolls is a ledger read of zero, not something the user does.
     second.note_ledger(0, 0, 0);
     assert_eq!(
-        super::open_route(1, 2, false, &nets, &networks),
+        super::open_route(1, 2, false, &nets, &networks, &[]),
         Some(1),
         "the new window re-admits the other adapter on its own"
     );
@@ -1406,7 +1645,7 @@ fn the_single_stream_waits_out_the_limit_too() {
 
 #[test]
 fn the_gate_halves_to_one_and_creeps_back() {
-    let gate = super::Gate::new(8);
+    let gate = super::Gate::with_cooldown(8, Duration::ZERO);
     // Each halving reports the width it was called from, because that is the
     // width the host just refused and the ramp has to remember.
     assert_eq!(gate.halve(), (8, 4));
@@ -1426,14 +1665,35 @@ fn the_gate_halves_to_one_and_creeps_back() {
     assert_eq!(gate.width(), 8, "widening stops at the requested width");
     assert_eq!(gate.widen(8), 8, "already as wide as the job allows");
 
-    assert_eq!(super::Gate::new(1).halve(), (1, 1), "a single worker is already at the floor");
+    assert_eq!(
+        super::Gate::with_cooldown(1, Duration::ZERO).halve(),
+        (1, 1),
+        "a single worker is already at the floor"
+    );
     assert!(super::Gate::new(0).try_acquire(), "a zero budget still lets one through");
 
-    let narrowed = super::Gate::new(2);
+    let narrowed = super::Gate::with_cooldown(2, Duration::ZERO);
     narrowed.halve();
     assert!(narrowed.try_acquire(), "the floor still serves one connection");
     assert!(!narrowed.try_acquire(), "one budget slot means one connection at a time");
 }
+
+/// Eight streams hear the same 429 almost together; the host said one thing and
+/// the gate must pay for it once. The second, third, ... refusal inside the
+/// cooldown report no change at all, and after it lapses the host gets to say it
+/// again.
+#[test]
+fn a_burst_of_refusals_narrows_the_gate_once() {
+    let gate = super::Gate::with_cooldown(8, Duration::from_millis(30));
+    assert_eq!(gate.halve(), (8, 4));
+    assert_eq!(gate.halve(), (4, 4), "a second worker's 429 is the same decision");
+    assert_eq!(gate.halve(), (4, 4));
+    assert_eq!(gate.width(), 4);
+
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(gate.halve(), (4, 2), "a later refusal is a new decision");
+}
+
 
 /// The Settings dial promised 32 streams; with a fixed 8 MiB slice a 100 MB
 /// file only affords 13 of them, so the rest of the control was a lie. Sizing
@@ -2622,7 +2882,13 @@ fn healthy(now_ms: i64, bytes: u64, width: usize, pending: usize) -> RampSample 
 
 /// The shipped clocks, spelled out so a reader sees what a test assumes.
 fn clocks() -> RampTuning {
-    RampTuning { window_ms: 1_000, share_pct: 50, refuse_cool_ms: 60_000 }
+    RampTuning {
+        window_ms: 1_000,
+        share_pct: 50,
+        refuse_cool_ms: 60_000,
+        dip_min_bytes: 0,
+        ..Default::default()
+    }
 }
 
 /// Windows short enough that a real job reaches several of them before the
@@ -3026,6 +3292,102 @@ fn a_fair_host_climbs_the_whole_ladder() {
 }
 
 #[test]
+fn a_dip_reopens_a_plateaued_bond() {
+    let t = clocks();
+    let mut s = RampState::new(8, 32, 0);
+    assert_eq!(next_width(&healthy(1_000, 1_000, 8, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(2_000, 1_150, 9, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(
+        next_width(&healthy(3_000, 1_150, 10, 12), &mut s, &t),
+        RampAction::Plateau,
+        "the eleventh stream owes 1 188 and the window carried 1 150"
+    );
+    assert!(s.plateau);
+
+    // The same rate a second later is the same answer, not a dip.
+    assert_eq!(next_width(&healthy(4_000, 1_150, 10, 12), &mut s, &t), RampAction::Hold);
+    assert!(s.plateau);
+
+    // Half the rate is the host throttling the connection: the plateau was the
+    // luck of one window, and another stream is how this host is beaten.
+    assert_eq!(next_width(&healthy(5_000, 500, 10, 12), &mut s, &t), RampAction::Grow);
+    assert!(!s.plateau, "a dip clears the verdict");
+    // Priced from the dip: step_bill(500, 10, 50) = 500 + 25 + 1.
+    assert_eq!(s.gain_bar, Some(526), "and the reopened step still has to pay");
+}
+
+#[test]
+fn a_quiet_dip_still_reopens_a_plateaued_bond() {
+    let t = clocks();
+    let mut s = RampState::new(8, 32, 0);
+    assert_eq!(next_width(&healthy(1_000, 1_000, 8, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(2_000, 1_150, 9, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(3_000, 1_150, 10, 12), &mut s, &t), RampAction::Plateau);
+
+    // A 57 % dip is several connections paused at once, which trips `quiet` by
+    // definition — and on the 2026-12-03 host that made every dip window
+    // unusable and left the plateau latched. Bytes still landed, so the dip is
+    // the host throttling the bond, and one more stream is the answer.
+    let mut dip = healthy(4_000, 500, 10, 12);
+    dip.quiet = true;
+    assert_eq!(next_width(&dip, &mut s, &t), RampAction::Grow);
+    assert!(!s.plateau);
+}
+
+#[test]
+fn a_stalled_window_is_not_a_dip() {
+    let t = RampTuning { dip_min_bytes: 1_000, ..clocks() };
+    let mut s = RampState::new(8, 32, 0);
+    assert_eq!(next_width(&healthy(1_000, 1_000, 8, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(2_000, 1_150, 9, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(3_000, 1_150, 10, 12), &mut s, &t), RampAction::Plateau);
+
+    // Under the floor: an outage, not a rate. A socket added here would have
+    // nothing to carry.
+    let mut stalled = healthy(4_000, 500, 10, 12);
+    stalled.quiet = true;
+    assert_eq!(next_width(&stalled, &mut s, &t), RampAction::Hold);
+    assert!(s.plateau, "a stall is the hedge's business, not the ramp's");
+}
+
+#[test]
+fn a_refusal_reopens_a_plateaued_bond() {
+    let t = clocks();
+    let mut s = RampState::new(8, 32, 0);
+    assert_eq!(next_width(&healthy(1_000, 1_000, 8, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(2_000, 1_150, 9, 12), &mut s, &t), RampAction::Grow);
+    assert_eq!(next_width(&healthy(3_000, 1_150, 10, 12), &mut s, &t), RampAction::Plateau);
+
+    // The host objecting is newer information than the window that plateaued
+    // the ramp; the step back up under the lower ceiling is meant to be free
+    // of a bill, and a latched plateau would freeze the width for the job.
+    s.note_refusal(10, 4_000);
+    assert!(!s.plateau, "a no outranks the plateau's window");
+    assert_eq!(s.ceiling, 9, "and the ceiling still drops under the objection");
+}
+
+#[test]
+fn a_steady_host_never_reopens_its_plateau() {
+    let t = clocks();
+    let mut s = RampState::new(8, 32, 0);
+    // A client cap: the total does not move when a stream is added.
+    assert_eq!(next_width(&healthy(1_000, 5_000_000, 8, 40), &mut s, &t), RampAction::Grow);
+    assert_eq!(
+        next_width(&healthy(2_000, 5_000_000, 9, 40), &mut s, &t),
+        RampAction::Plateau
+    );
+    // Every later window holds the cap's rate, so none of them is a dip.
+    for step in 3..=20 {
+        assert_eq!(
+            next_width(&healthy(step * 1_000, 5_000_000, 9, 40), &mut s, &t),
+            RampAction::Hold,
+            "a capped host keeps its plateau at {step}s"
+        );
+    }
+    assert!(s.plateau);
+}
+
+#[test]
 fn a_host_that_adds_no_bytes_plateaus_at_the_first_step() {
     let t = clocks();
     let mut s = RampState::new(8, 32, 0);
@@ -3277,8 +3639,10 @@ fn a_run_that_met_a_rate_limit_leaves_its_width_on_the_row() {
 fn a_refusal_takes_the_ceiling_down_with_it() {
     let size = 12 * 1024 * 1024;
     let chaos = Chaos::start(size);
-    // Two refusals, each with a second to wait, on a paced server so the job
-    // outlives both and the ceiling they leave behind is observable.
+    // Both refusals land on the first two requests of an eight-stream opening:
+    // that is one host decision heard by two workers, so the ceiling drops once,
+    // under the width that was actually objected to. The 2026-11-01 wobble was
+    // this burst read as eight separate verdicts, which ratcheted the bond shut.
     let url = chaos.url("?throttle=2&after=1&bps=1048576");
     let fx = Fixture::new("ramp-refusal", &url, Some(1024 * 1024), None);
     let ctx = RunContext { ramp: fast_ramp(), ..fx.ctx() };
@@ -3289,18 +3653,16 @@ fn a_refusal_takes_the_ceiling_down_with_it() {
     assert_eq!(fx.published(), body(size));
 
     let refusals = fx.history_json("throttled");
-    assert_eq!(refusals.len(), 2, "{refusals:?}");
+    assert_eq!(refusals.len(), 1, "a burst of refusals is one decision: {refusals:?}");
     assert_eq!(refusals[0]["previous"].as_i64(), Some(8));
     assert_eq!(
         refusals[0]["ceiling"].as_i64(),
         Some(7),
         "one under the width that was objected to"
     );
-    assert_eq!(refusals[1]["previous"].as_i64(), Some(4));
-    assert_eq!(refusals[1]["ceiling"].as_i64(), Some(3), "the second refusal is not forgiven");
 
     let final_row = &fx.history_json("ramp-final")[0];
-    assert_eq!(final_row["ceiling"].as_i64(), Some(3));
+    assert_eq!(final_row["ceiling"].as_i64(), Some(7), "the ceiling under the objection stands");
     assert_eq!(
         final_row["workers"].as_i64(),
         Some(8),
@@ -3309,7 +3671,7 @@ fn a_refusal_takes_the_ceiling_down_with_it() {
     // The 60s recovery is left at its real length on purpose: a test that spent
     // a minute waiting proves nothing about the rule.
     let width = final_row["width"].as_i64().unwrap();
-    assert!(width <= 3, "the width crept past what the host agreed to: {final_row}");
+    assert!(width <= 7, "the width crept past what the host agreed to: {final_row}");
 }
 
 #[test]
@@ -3504,6 +3866,7 @@ fn the_third_bucket_is_priced_before_anything_uses_it() {
                         &global,
                         bucket.as_ref(),
                         &mut report,
+                        super::Preempt::default(),
                     )
                     .unwrap_or_else(|_| panic!("a stream failed its block"));
                 });

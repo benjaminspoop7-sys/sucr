@@ -24,9 +24,14 @@ export function body(size, seed = 1) {
  *   modified=<stamp> serve that Last-Modified stamp instead of the fixed one
  *   delay=<ms>    wait before writing headers
  *   bps=<n>       pace the body at n bytes per second
+ *   bpsmod=<k>    pace only every k-th real request (rotating counter), so a
+ *                 client re-rolling a slow connection can draw a fast one
  *   throttle=<n>  answer 429 + Retry-After to the first n real requests
  *                 (the 1-byte range probe is always exempt)
  *   after=<secs>  the Retry-After value a throttle sends (default 1)
+ *   throttlefrom=<ip> always answer 429 to real requests whose source address
+ *                 is that ip — a per-device limit on a bonded client. Other
+ *                 source addresses are served normally; the probe is exempt.
  */
 export async function startChaos(options = {}) {
   const size = options.size ?? 4 * 1024 * 1024;
@@ -38,6 +43,9 @@ export async function startChaos(options = {}) {
   // Every request carries the same query, so the refusal budget is taken from
   // the first one and spent across the run.
   let throttlesLeft = null;
+  // Real (non-probe) request number, so `bpsmod` can pace a deterministic
+  // subset of connections while the rest run free.
+  let realSeq = 0;
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -46,6 +54,7 @@ export async function startChaos(options = {}) {
 
     const delay = Number(q.get('delay') ?? 0);
     const bps = Number(q.get('bps') ?? 0);
+    const bpsMod = Number(q.get('bpsmod') ?? 0);
     const dropAt = q.has('drop') ? Number(q.get('drop')) : null;
     const stallAt = q.has('stall') ? Number(q.get('stall')) : null;
     const cutAt = q.has('cut') ? Number(q.get('cut')) : null;
@@ -57,8 +66,13 @@ export async function startChaos(options = {}) {
     const servedModified = q.get('modified') ?? lastModified;
     if (throttlesLeft === null) throttlesLeft = Number(q.get('throttle') ?? 0);
     const afterSecs = Number(q.get('after') ?? 1);
+    const throttleFrom = q.get('throttlefrom');
+    const peer = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+    const refusedPeer = throttleFrom !== null && peer === throttleFrom && req.headers.range !== 'bytes=0-0';
 
     const answer = () => {
+      const seq = req.headers.range === 'bytes=0-0' ? 0 : ++realSeq;
+      const pace = bps > 0 && (bpsMod <= 0 || seq % bpsMod === 0);
       let start = 0;
       let end = size - 1;
       let status = 200;
@@ -70,6 +84,14 @@ export async function startChaos(options = {}) {
       // stream sends no Range at all, so it counts as a real transfer.
       if (throttlesLeft > 0 && range !== 'bytes=0-0') {
         throttlesLeft -= 1;
+        stats.throttled += 1;
+        res.writeHead(429, { 'Retry-After': String(afterSecs) });
+        res.end();
+        return;
+      }
+      // A per-device limit: only the named source address is refused, so a
+      // bonded client's other route keeps being served.
+      if (refusedPeer) {
         stats.throttled += 1;
         res.writeHead(429, { 'Retry-After': String(afterSecs) });
         res.end();
@@ -118,14 +140,14 @@ export async function startChaos(options = {}) {
 
       let sent = 0;
       let pacedFrom = 0;
-      const STEP = bps > 0 ? 16 * 1024 : 64 * 1024;
+      const STEP = pace ? 16 * 1024 : 64 * 1024;
 
       const pump = () => {
         if (sent >= slice.length) {
           res.end();
           return;
         }
-        if (bps > 0 && pacedFrom === 0) pacedFrom = Date.now();
+        if (pace && pacedFrom === 0) pacedFrom = Date.now();
         const n = Math.min(STEP, slice.length - sent);
         const chunk = Buffer.from(slice.subarray(sent, sent + n));
         if (corruptAt !== null && corruptAt >= sent && corruptAt < sent + n) {
@@ -154,7 +176,7 @@ export async function startChaos(options = {}) {
         }
         res.write(chunk, () => {
           sent += n;
-          if (bps > 0) {
+          if (pace) {
             const due = pacedFrom + (sent / bps) * 1000;
             setTimeout(pump, Math.max(0, due - Date.now()));
           } else {

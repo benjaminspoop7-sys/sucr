@@ -38,6 +38,15 @@ export interface Download {
    *  once a job ends, so this is what keeps a finished card from quoting only
    *  the number the dial promised. */
   streamsFinal?: number | null;
+  /** Publish-phase progress while every block is in but the row still says
+   *  downloading: the hash reading the file back before it gets its name. */
+  stitch?: {
+    phase: string;
+    done: number;
+    total: number;
+    bps: number;
+    etaSecs: number | null;
+  } | null;
   checksumAlgo: string | null;
   checksumHex: string | null;
   resumable: boolean | null;

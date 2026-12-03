@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
@@ -30,6 +30,18 @@ pub const FAIL: u8 = 3;
 pub const RESTART: u8 = 4;
 
 const MAX_ATTEMPTS: u32 = 5;
+/// Extra legs a block gets while the host is only saying "slow down". A 429 or
+/// 503 is a waiting instruction, not a broken block: when a stubborn host hands
+/// all of a block's first attempts to the limiter, the block still needs to be
+/// there when the limiter lets up — failing the whole job at five waits is what
+/// the 2026-11-01 "the rest kept failing" run was.
+const RATE_LIMIT_LEGS: u32 = 3;
+/// How many slow connections one block may cut and re-roll before it runs
+/// whatever it draws. A host that paces every connection (the 2026-12-03 probe
+/// window showed 0.25 MiB/s per connection across the board) must not turn the
+/// cut into an endless handshake loop; after this cap the block finishes on the
+/// connection it has.
+const MAX_PREEMPTIONS: u32 = 8;
 const PROGRESS_MS: u128 = 150;
 
 /// How a job spreads its streams over the routes it was handed.
@@ -121,6 +133,64 @@ fn hedge_stall_ms() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3_000)
+}
+
+/// When a connection that is moving almost nothing gets cut and re-rolled.
+///
+/// Each connection is a draw from the host's per-connection allowance, and the
+/// draws are wildly unequal: the 2026-12-03 part runs logged attempts averaging
+/// 5.6 MiB/s next to attempts averaging 0.36 MiB/s, and a connection's rate
+/// stays characteristic of that connection for its whole life. A stream that
+/// has moved almost nothing in its first seconds is very unlikely to warm up,
+/// so the worker ends that request and asks again on a fresh socket — a new
+/// draw — keeping every byte already written. `after_ms == 0` disables the
+/// rule; `SUCR_PREEMPT_MS` / `SUCR_PREEMPT_BYTES` exist so the cut can be sized
+/// against a real host without shipping the guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preempt {
+    /// How long a connection may run before its rate is judged.
+    pub after_ms: u64,
+    /// A connection that moved fewer bytes than this in `after_ms` is cut.
+    pub under_bytes: u64,
+}
+
+impl Default for Preempt {
+    fn default() -> Self {
+        Preempt {
+            after_ms: 0,
+            under_bytes: 3 << 20,
+        }
+    }
+}
+
+impl Preempt {
+    pub fn enabled(&self) -> bool {
+        self.after_ms > 0 && self.under_bytes > 0
+    }
+
+    pub fn from_env() -> Preempt {
+        let mut p = Preempt::default();
+        if let Ok(v) = std::env::var("SUCR_PREEMPT_MS") {
+            if let Ok(ms) = v.parse() {
+                p.after_ms = ms;
+            }
+        }
+        if let Ok(v) = std::env::var("SUCR_PREEMPT_BYTES") {
+            if let Ok(b) = v.parse() {
+                p.under_bytes = b;
+            }
+        }
+        p
+    }
+}
+
+/// Whether a live attempt has earned being cut.
+///
+/// The remaining-bytes floor keeps the rule away from a block that is nearly
+/// done: re-rolling the last few hundred kilobytes would pay a handshake to
+/// save less than the handshake costs.
+fn preempt_due(cfg: Preempt, elapsed_ms: u64, moved: u64, remaining: u64) -> bool {
+    cfg.enabled() && elapsed_ms >= cfg.after_ms && moved < cfg.under_bytes && remaining > cfg.under_bytes
 }
 
 /// How often the ramp's ticker wakes to look for the job ending, between the
@@ -283,12 +353,12 @@ fn route_spent(networks: &NetworkScopes, id: Option<i64>) -> bool {
 }
 
 /// The route this claim should leave on, or `None` when every route the policy
-/// may use is out of bytes.
+/// may use is out of bytes or sitting a refusal out.
 ///
 /// Scans from the index the policy asked for, so a job with no allowances set
 /// gets exactly the route it got before this function existed: the wrap is only
-/// ever reached from a device that has met its allowance, and it hands the block
-/// to the next one rather than failing the download.
+/// ever reached from a device that has met its allowance or is cooling, and it
+/// hands the block to the next one rather than failing the download.
 ///
 /// `hedge` narrows the band to the secondary routes, because the half being
 /// raced must not fall back onto the stream that went quiet.
@@ -298,6 +368,7 @@ fn open_route(
     hedge: bool,
     route_nets: &[Option<i64>],
     networks: &NetworkScopes,
+    cooling: &[bool],
 ) -> Option<usize> {
     if count == 0 {
         return None;
@@ -306,6 +377,11 @@ fn open_route(
     let first = preferred.saturating_sub(base) % span;
     for step in 0..span {
         let candidate = base + (first + step) % span;
+        // A route a refusal has sidelined takes no new claim until its cooldown
+        // is over, so the devices that are answering keep the streams.
+        if cooling.get(candidate).copied().unwrap_or(false) {
+            continue;
+        }
         if !route_spent(networks, route_nets.get(candidate).copied().flatten()) {
             return Some(candidate);
         }
@@ -573,6 +649,11 @@ pub fn run(ctx: RunContext, id: i64, cancel: Arc<AtomicU8>) -> Result<(), JobErr
             Err(e) => Err(e),
         },
     };
+    // Publish progress must not outlive the publish: a paused or failed job
+    // would otherwise keep quoting a percent that no longer moves.
+    if let Some(live) = ctx.live.as_ref() {
+        live.finish_stitch();
+    }
     match outcome {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -663,15 +744,24 @@ fn download(
             }),
         );
     }
-    let mut candidates = routes.clone();
-    let escapable = candidates.len() > 1;
-    if escapable {
-        candidates.push(Route::default_route());
-    }
-
+    // A bond asks every device rather than stopping at the first one that
+    // answers. A device that cannot carry this job — a phone whose tethering is
+    // on with no upstream behind it, an adapter on a subnet the host is not on —
+    // has to leave the pool here; discovered on its first block instead, it
+    // costs half the streams a failed handshake each and reads as a stall.
+    //
+    // A per-device refusal (a 429 from a rate-limited address, a 403 edge rule)
+    // is that address's answer, not the bond's, so the remaining devices are
+    // still asked. The OS default route is kept back as the last resort: it is
+    // only probed when no bound device reached the host at all.
+    let bonded = routes.len() > 1;
     let mut answered: Option<JobError> = None;
     let mut unreachable: Option<JobError> = None;
-    let mut reached: Option<(usize, ureq::Agent, Probe)> = None;
+    let mut first_probe: Option<Probe> = None;
+    // Bound routes that answered, in probe order: the pool the job will run on.
+    let mut answered_routes: Vec<(usize, ureq::Agent)> = Vec::new();
+    // Bound routes that could not answer at all.
+    let mut failed: Vec<usize> = Vec::new();
     // The host's pasted browser session, if the user gave one. Read once, here:
     // it decides the identity of every agent this job builds and the Cookie on
     // every request it makes, so a pre-flight that gets through and workers that
@@ -685,12 +775,14 @@ fn download(
     };
     let ua = ride(row.ua.as_deref(), session.as_ref().and_then(|s| s.user_agent.as_deref()));
     let cookie = ride(row.cookie.as_deref(), session.as_ref().map(|s| s.cookie.as_str()));
-    for (i, cand) in candidates.iter().enumerate() {
+    for (i, cand) in routes.iter().enumerate() {
         let agent = cand.agent_with(ua);
         match probe(&agent, &row.url, row.referer.as_deref(), cookie) {
             Ok(p) => {
-                reached = Some((i, agent, p));
-                break;
+                if first_probe.is_none() {
+                    first_probe = Some(p);
+                }
+                answered_routes.push((i, agent));
             }
             Err(e) => {
                 // Record what each route said, so the inspector can show the
@@ -707,39 +799,102 @@ fn download(
                     }),
                 );
                 ctx.emit(id);
-                let said_so = e.status.is_some();
-                if said_so {
-                    answered = Some(e);
-                    break;
+                if e.status.is_some() {
+                    answered.get_or_insert(e);
+                } else {
+                    unreachable.get_or_insert(e);
                 }
-                if unreachable.is_none() {
-                    unreachable = Some(e);
-                }
+                failed.push(i);
             }
         }
     }
-    let (used, agent, mut probe) = match reached {
-        Some(v) => v,
-        None => return Err(answered.or(unreachable).expect("a probe that failed reports why")),
-    };
-    if escapable && used + 1 == candidates.len() {
-        // Only the unbonded route got through. Bonding is off for this job, and
-        // the map stays uncoloured instead of crediting a device that carried
-        // nothing.
-        routes = vec![Route::default_route()];
-        history(
-            conn,
-            id,
-            "bond-fallback",
-            json!({
-                "tried": candidates.iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
-            }),
-        );
-    } else if used > 0 {
-        // Keep the route that answered first: the workers pair `agents[i]` with
-        // `routes[i]`, and the pooled handshake the probe just made is index 0.
-        routes.rotate_left(used);
+    let agents: Vec<ureq::Agent>;
+    if answered_routes.is_empty() {
+        if !bonded {
+            return Err(answered
+                .or(unreachable)
+                .expect("a probe that failed reports why"));
+        }
+        // No device in the pool reached the host. The unbonded route is the last
+        // resort: it uses whatever interface the routing table picks, so it may
+        // still carry the job when every bound address cannot. Bonding is off for
+        // this run and the map stays uncoloured rather than crediting a device
+        // that carried nothing.
+        let fallback = Route::default_route();
+        let agent = fallback.agent_with(ua);
+        match probe(&agent, &row.url, row.referer.as_deref(), cookie) {
+            Ok(p) => {
+                first_probe = Some(p);
+                routes = vec![fallback];
+                agents = vec![agent];
+                history(
+                    conn,
+                    id,
+                    "bond-fallback",
+                    json!({
+                        "tried": failed
+                            .iter()
+                            .map(|i| ctx.routes[*i].label.clone())
+                            .collect::<Vec<_>>(),
+                    }),
+                );
+            }
+            Err(e) => {
+                history(
+                    conn,
+                    id,
+                    "probe",
+                    json!({
+                        "status": e.status,
+                        "error": e.code,
+                        "detail": e.message,
+                        "route": "Default route",
+                    }),
+                );
+                ctx.emit(id);
+                if e.status.is_some() {
+                    answered.get_or_insert(e);
+                } else {
+                    unreachable.get_or_insert(e);
+                }
+                return Err(answered
+                    .or(unreachable)
+                    .expect("a probe that failed reports why"));
+            }
+        }
+    } else {
+        if bonded && !failed.is_empty() {
+            history(
+                conn,
+                id,
+                "route-excluded",
+                json!({
+                    "dropped": failed
+                        .iter()
+                        .map(|i| routes[*i].label.clone())
+                        .collect::<Vec<_>>(),
+                    "kept": answered_routes
+                        .iter()
+                        .map(|(i, _)| routes[*i].label.clone())
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
+        // Survivors only, in probe order: the first answer leads, and its agent
+        // already holds the pooled handshake the first stream will reuse.
+        routes = answered_routes
+            .iter()
+            .map(|(i, _)| routes[*i].clone())
+            .collect();
+        agents = answered_routes
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect();
     }
+    let mut probe = first_probe.expect("a probe answered");
+    // The route list and the agents are now the same length and in the same
+    // order; this one is the agent the probe used, the one a single stream keeps.
+    let agent = agents[0].clone();
     // The probe reached the server, so a route exists to it. Ask which interface
     // that route leaves on and name it, instead of booking nothing — except under
     // a proxy, where the answer would name the device that reaches the *origin*
@@ -924,7 +1079,7 @@ fn download(
             .map(|b| b as u64)
             .unwrap_or_else(|| adaptive_block(total, band.start, DEFAULT_BLOCK))
             .min(total.max(1));
-        parallel_download(conn, ctx, &routes, id, row, &probe, &agent, ua, &staging, total, block_size, &band, cancel, base)
+        parallel_download(conn, ctx, &routes, id, row, &probe, agents, &staging, total, block_size, &band, cancel, base)
     } else {
         conn.execute(
             "UPDATE downloads SET streams_mode = 'single', block_size = NULL, block_count = NULL WHERE id = ?1",
@@ -1575,6 +1730,16 @@ enum Msg {
         previous: usize,
         wait_secs: u64,
     },
+    /// One device of a bond answered a refusal for itself (a rate limit on its
+    /// own address, or a handshake it could not complete). The route sits the
+    /// refusal out while the other devices carry the job, so this does not
+    /// narrow the gate — it is its own line, not a `Throttle`.
+    RouteCooled {
+        idx: usize,
+        route: usize,
+        status: u16,
+        wait_secs: u64,
+    },
     Fail { idx: usize, code: &'static str, why: String },
     Restart,
     /// The ramp's clock. A second thread cannot touch SQLite, so the ticker only
@@ -1630,10 +1795,10 @@ fn parallel_download(
     id: i64,
     row: &Row,
     probe: &Probe,
-    agent: &ureq::Agent,
-    // The pre-flight's session identity, so a second route handshakes as the same
-    // client the server already said yes to.
-    user_agent: Option<&str>,
+    // One agent per route, in route order, handed over from the probe: each one
+    // already holds that device's handshake, and its pool is private to the
+    // route so a socket can never leave on a device the plan did not choose.
+    agents: Vec<ureq::Agent>,
     staging: &Path,
     total: u64,
     block_size: u64,
@@ -1643,14 +1808,6 @@ fn parallel_download(
 ) -> Result<u64, JobError> {
     let live = ctx.live.as_ref();
 
-    // The route the probe already used is `routes[0]` and keeps its pooled
-    // connection, so the first worker reuses it instead of opening a second
-    // handshake.
-    let mut agents: Vec<ureq::Agent> = Vec::with_capacity(routes.len());
-    agents.push(agent.clone());
-    for route in routes.iter().skip(1) {
-        agents.push(route.agent_with(user_agent));
-    }
     let agents = Arc::new(agents);
     // The adapter behind each route index, kept beside the agents it belongs to.
     let route_nets: Vec<Option<i64>> = routes.iter().map(|r| r.network_id).collect();
@@ -1834,7 +1991,10 @@ fn parallel_download(
         global: Arc::clone(&ctx.global),
         networks: Arc::clone(&ctx.networks),
         route_nets,
+        labels: routes.iter().map(|r| r.label.clone()).collect(),
+        health: Arc::new(RouteHealth::new(routes.len())),
         policy: ctx.policy,
+        preempt: ctx.ramp.preempt,
     };
     for w in 0..threads {
         handles.push(env.spawn(tx.clone(), w, &alive));
@@ -2013,8 +2173,13 @@ fn parallel_download(
                 history(conn, id, "block-retry", json!({ "block": idx, "why": why }));
             }
             Msg::Throttle { idx, status, streams, previous, wait_secs } => {
-                clean = 0;
-                ramp.note_refusal(previous, now_ms());
+                // `previous == streams` means this refusal arrived inside the
+                // gate's cooldown: the host already made its point, and letting
+                // it drop the ceiling again would ratchet the bond shut.
+                if previous != streams {
+                    clean = 0;
+                    ramp.note_refusal(previous, now_ms());
+                }
                 // One line per distinct decision, not one per refused block: a
                 // host that rate-limits every chunk would otherwise bury the
                 // activity log in identical rows.
@@ -2034,6 +2199,24 @@ fn parallel_download(
                         }),
                     );
                 }
+            }
+            Msg::RouteCooled { idx, route, status, wait_secs } => {
+                // A device sitting a refusal out is not the host reining the bond
+                // in: the width is untouched, the other devices keep their
+                // streams, and the row says which device stepped aside.
+                let r = &routes[route % routes.len()];
+                history(
+                    conn,
+                    id,
+                    "route-cooled",
+                    json!({
+                        "block": idx,
+                        "route": r.label,
+                        "status": status,
+                        "waitSecs": wait_secs,
+                        "streams": gate.width(),
+                    }),
+                );
             }
             Msg::Fail { idx, code, why } => {
                 let _ = conn.execute(
@@ -2126,7 +2309,16 @@ fn parallel_download(
                 // across a bond change. Only "too young to be a measurement" keeps
                 // accumulating, because that is the hold the loaded transfer hits when
                 // the coordinator drains a backlog of ticks 22-90 ms apart.
-                if !matches!(action, RampAction::Hold) || quiet || shifted || sample.host_bytes == 0
+                if !matches!(action, RampAction::Hold)
+                    || quiet
+                    || shifted
+                    || sample.host_bytes == 0
+                    // Under a plateau a full window is a verdict even when it only
+                    // says "hold". Left open, the window keeps accumulating and a
+                    // 1 s dip is averaged into a 10-20 s mean — which is how the
+                    // 2026-12-03 pass sat at 18 streams while the probe measured
+                    // 38 sub-threshold seconds and growth never reopened.
+                    || (ramp.plateau && sample.span_ms >= ctx.ramp.window_ms)
                 {
                     ramp_landed = landed;
                     ramp_limited = paced;
@@ -2357,6 +2549,58 @@ fn flush_blocks(conn: &Connection, id: i64, plan: &[BlockSpec], done: &[u64], la
 /// every four chunks instead of being re-flooded at once.
 const WIDEN_AFTER_CLEAN: usize = 4;
 
+/// How long a route sits out after a handshake it could not complete while
+/// another route still carries the job.
+///
+/// A tethered phone keeps its adapter Up and its address routable with no
+/// upstream behind it, and a socket bound to it fails to connect rather than
+/// answer slowly — that refused connect is the only signal there is. Ten
+/// seconds is longer than a radio handover and short enough to re-admit a phone
+/// that came back before the file is through.
+const ROUTE_SILENT_COOL_MS: i64 = 10_000;
+
+/// Which routes a refusal has sidelined, and until when.
+///
+/// One device of a bond answering for itself — a per-IP rate limit, or a
+/// handshake that cannot complete — is that device's trouble, not the bond's.
+/// Halving every stream for it is what turns one device's problem into both
+/// devices': the open route keeps its width and the refused one sits out until
+/// its own clock (the host's `Retry-After`, or [`ROUTE_SILENT_COOL_MS`]) lets it
+/// back in. A refusal that arrives with every route already sidelined is
+/// evidence about the host, and is still answered by narrowing the gate.
+struct RouteHealth {
+    until: Vec<std::sync::atomic::AtomicI64>,
+}
+
+impl RouteHealth {
+    fn new(count: usize) -> RouteHealth {
+        RouteHealth {
+            until: (0..count)
+                .map(|_| std::sync::atomic::AtomicI64::new(0))
+                .collect(),
+        }
+    }
+
+    fn cooling(&self, route: usize, now: i64) -> bool {
+        self.until
+            .get(route)
+            .is_some_and(|t| t.load(Ordering::Relaxed) > now)
+    }
+
+    /// Never shortens a cooldown another stream already asked for.
+    fn cool(&self, route: usize, until: i64) {
+        if let Some(t) = self.until.get(route) {
+            t.fetch_max(until, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The cooling mask for one claim. `open_route` takes it as a slice so the rule
+/// itself carries no clock and stays testable with literals.
+fn route_cooling(health: &RouteHealth, count: usize, now: i64) -> Vec<bool> {
+    (0..count).map(|r| health.cooling(r, now)).collect()
+}
+
 /// What one ramp window measured. Built by the ramp thread, read by
 /// [`next_width`], which holds no clock and no socket so the whole rule is
 /// testable with literals.
@@ -2414,6 +2658,10 @@ pub struct RampState {
     /// re-tested at the same rate as one that has been quiet for a minute.
     pub last_raise_ms: i64,
     pub plateau: bool,
+    /// The fastest full window this job has measured, in host bytes per second.
+    /// A window far under it is the host throttling the connection again, not a
+    /// host with nothing left to give — see [`DIP_PCT`].
+    pub best_bps: u64,
 }
 
 /// The ramp's clocks and its appetite for risk. Production runs the default;
@@ -2428,6 +2676,10 @@ pub struct RampTuning {
     /// ask the wider the job runs — see [`step_bill`].
     pub share_pct: u64,
     pub refuse_cool_ms: i64,
+    /// The floor under a dip, in bytes per window — see [`DIP_MIN_BYTES`].
+    pub dip_min_bytes: u64,
+    /// The slow-connection cut — see [`Preempt`].
+    pub preempt: Preempt,
 }
 
 impl Default for RampTuning {
@@ -2436,6 +2688,8 @@ impl Default for RampTuning {
             window_ms: 1_000,
             share_pct: 50,
             refuse_cool_ms: 60_000,
+            dip_min_bytes: DIP_MIN_BYTES,
+            preempt: Preempt::default(),
         }
     }
 }
@@ -2464,6 +2718,17 @@ fn step_bill(bytes: u64, width: usize, share_pct: u64) -> u64 {
     bytes.saturating_add(extra).saturating_add(1)
 }
 
+/// How far under the job's best window a window has to fall to count as a dip,
+/// in percent of that best. The 2026-12-03 live pass measured this host holding
+/// a 4.4 MB/s median against a 13.5 MB/s maximum, so anything near the best is
+/// weather; half the rate is the per-connection throttle biting.
+const DIP_PCT: u64 = 60;
+
+/// The floor under a dip, in bytes per window. A host throttling a bond still
+/// moves a block's worth of megabytes; a window under this is a stall, and a
+/// stalled bond gets the hedge, not a socket it cannot fill.
+const DIP_MIN_BYTES: u64 = 1 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RampAction {
     Hold,
@@ -2471,7 +2736,8 @@ pub enum RampAction {
     Grow,
     /// The ceiling climbs back by one after a minute without a refusal.
     Raise,
-    /// The last growth bought nothing: stop growing for the rest of the job.
+    /// The last growth bought nothing: stop growing until the host's own rate
+    /// collapses (a dip), which is a throttle on the connection, not a client cap.
     Plateau,
 }
 
@@ -2496,10 +2762,9 @@ pub fn next_width(sample: &RampSample, state: &mut RampState, tuning: &RampTunin
         state.gain_bar = None;
         return RampAction::Hold;
     }
-    // An unfair window — silent, paced end to end, or one where nothing landed at all,
-    // which is the same reading — is no evidence about the host, and it does not get to
-    // spend the bar either.
-    if sample.quiet || sample.host_bytes == 0 || state.plateau {
+    // A window where nothing landed at all is no evidence about the host, and it
+    // does not get to spend the bar either.
+    if sample.host_bytes == 0 {
         return RampAction::Hold;
     }
     // Two clocks, both of which have to be answered before anything is judged: the
@@ -2513,6 +2778,40 @@ pub fn next_width(sample: &RampSample, state: &mut RampState, tuning: &RampTunin
     {
         return RampAction::Hold;
     }
+    let bps = sample.host_bytes.saturating_mul(1_000) / sample.span_ms.max(1) as u64;
+    // A plateau is one window's verdict, and on a host that throttles each connection
+    // it is a coin flip: the 2026-12-03 live pass plateaued at a width of 10 on a
+    // 11.5 MB/s window, having measured 13.5 MB/s at the same width seconds earlier.
+    // What a plateau must not survive is the host collapsing on its own — a window far
+    // under this job's best is the per-connection throttle biting again, and one more
+    // stream is the countermeasure. A host that caps the client instead holds a steady
+    // rate, so the plateau it earned is never reopened here.
+    if state.plateau {
+        let dip = state.best_bps > 0
+            && sample.host_bytes >= tuning.dip_min_bytes
+            && bps.saturating_mul(100) < state.best_bps.saturating_mul(DIP_PCT);
+        let room = sample.width < state.ceiling.min(state.hard)
+            && (sample.pending > 0 || sample.stealable)
+            && sample.width < sample.pending.saturating_mul(2) + usize::from(sample.stealable);
+        if !dip || !room {
+            state.best_bps = state.best_bps.max(bps);
+            return RampAction::Hold;
+        }
+        state.plateau = false;
+        state.last_change_ms = sample.now_ms;
+        state.gain_bar_span_ms = sample.span_ms.max(1);
+        state.gain_bar = Some(step_bill(sample.host_bytes, sample.width, tuning.share_pct));
+        return RampAction::Grow;
+    }
+    // A silent stream makes the window no evidence about the host, so it may not
+    // answer the bar — the rule the 2026-12-03 pass needed above, where a host
+    // that paused connections in cohorts made every dip window "quiet" and the
+    // plateau was never reopened. Silence alone does not disqualify a dip there,
+    // because a dip of that size *is* several connections going quiet at once.
+    if sample.quiet {
+        return RampAction::Hold;
+    }
+    state.best_bps = state.best_bps.max(bps);
     // The bill for the last growth, judged as a rate rather than as a total. The window
     // answering it is only promised to be a full `window_ms` long, while the window that
     // priced it may have measured seconds behind a busy coordinator; comparing totals
@@ -2576,6 +2875,7 @@ impl RampState {
             last_change_ms: now,
             last_raise_ms: now,
             plateau: false,
+            best_bps: 0,
         }
     }
 
@@ -2593,8 +2893,18 @@ impl RampState {
         self.last_raise_ms = now;
         self.last_change_ms = now;
         self.gain_bar = None;
+        // The refusal is new information about a width the plateau never judged,
+        // and the step back up under the lower ceiling is meant to be free of a
+        // bill — a latched plateau would turn a 429 storm into a frozen width.
+        self.plateau = false;
     }
 }
+
+/// One narrowed width per this window: concurrent workers hear the same rate
+/// limit almost simultaneously and each used to call `Gate::halve`. Kept well
+/// below a Retry-After (the server's own "try again in 1s"), so a host that
+/// refuses again on the retry is a new decision, not a duplicate.
+const REFUSAL_COOLDOWN_MS: u64 = 500;
 
 /// How many workers may hold an open request at once.
 ///
@@ -2606,13 +2916,26 @@ impl RampState {
 struct Gate {
     active: AtomicUsize,
     budget: AtomicUsize,
+    /// When the last refusal actually narrowed the gate. A rate limit is one
+    /// host decision, but every worker in flight hears it at once; without this
+    /// a burst of eight 429s halved 8 -> 4 -> 2 -> 1 in a few milliseconds and
+    /// the job then crawled back up one stream per few chunks, which is the
+    /// wobble this debounce removes.
+    refused_at: Mutex<Option<Instant>>,
+    cooldown: Duration,
 }
 
 impl Gate {
     fn new(budget: usize) -> Self {
+        Self::with_cooldown(budget, Duration::from_millis(REFUSAL_COOLDOWN_MS))
+    }
+
+    fn with_cooldown(budget: usize, cooldown: Duration) -> Self {
         Gate {
             active: AtomicUsize::new(0),
             budget: AtomicUsize::new(budget.max(1)),
+            refused_at: Mutex::new(None),
+            cooldown,
         }
     }
 
@@ -2635,7 +2958,22 @@ impl Gate {
     /// Halves the width, floored at one so a single rate limit cannot stall the
     /// job. Returns the width it was called from and the new one: the ramp needs
     /// the first to know how far above what the host tolerated it had climbed.
+    ///
+    /// A refusal inside the cooldown reports `(width, width)` — no change — so
+    /// the caller can tell a real narrowing from the tail of one the host
+    /// already expressed.
     fn halve(&self) -> (usize, usize) {
+        if !self.cooldown.is_zero() {
+            let mut last = self.refused_at.lock().unwrap();
+            let now = Instant::now();
+            if let Some(at) = *last {
+                if now.duration_since(at) < self.cooldown {
+                    let width = self.budget.load(Ordering::SeqCst);
+                    return (width, width);
+                }
+            }
+            *last = Some(now);
+        }
         loop {
             let budget = self.budget.load(Ordering::SeqCst);
             let next = (budget / 2).max(1);
@@ -2731,7 +3069,14 @@ struct WorkerEnv {
     /// Which adapter each route index leaves on, frozen with the routes. Only the
     /// cap is re-read per attempt; the device a block belongs to never moves.
     route_nets: Vec<Option<i64>>,
+    /// The device names, in route order, so an attempt's chip can say which
+    /// device sat a refusal out instead of calling every route "the route".
+    labels: Vec<String>,
+    /// Which routes a refusal has sidelined, and until when — see [`RouteHealth`].
+    health: Arc<RouteHealth>,
     policy: BondPolicy,
+    /// The slow-connection cut this job runs with — see [`Preempt`].
+    preempt: Preempt,
 }
 
 impl WorkerEnv {
@@ -2776,7 +3121,7 @@ impl Drop for Left {
 fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
     let WorkerEnv {
         agents, url, etag, referer, cookie, plan, coords, file, next, gate, cancel, limit,
-        global, networks, route_nets, policy,
+        global, networks, route_nets, labels, health, policy, preempt,
     } = env;
     loop {
         if cancel.load(Ordering::SeqCst) != RUN {
@@ -2803,22 +3148,28 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
         // before it was ever asked for.
         coords[i].last_ms.store(now_ms(), Ordering::Relaxed);
         let mut attempt = 0u32;
+        let mut legs = 0u32;
+        let mut preemptions = 0u32;
         loop {
             if cancel.load(Ordering::SeqCst) != RUN {
                 coords[i].active.store(false, Ordering::SeqCst);
                 return;
             }
+            let now = now_ms();
+            let cooling = route_cooling(&health, agents.len(), now);
             let Some(route) = open_route(
                 policy.route_for(ordinal, attempt, agents.len()),
                 agents.len(),
                 false,
                 &route_nets,
                 &networks,
+                &cooling,
             ) else {
-                // Every device this job may use has met its allowance. Wait for the
-                // mirror to move rather than spending an attempt, failing the
-                // download, or spending bytes the user said were spent. The cancel
-                // check at the top of this loop is what makes the wait interruptible.
+                // Every device this job may use has met its allowance or is
+                // sitting a refusal out. Wait for it to move rather than
+                // spending an attempt, failing the download, or spending bytes
+                // the user said were spent. The cancel check at the top of this
+                // loop is what makes the wait interruptible.
                 std::thread::sleep(Duration::from_millis(TICK_POLL_MS));
                 continue;
             };
@@ -2856,6 +3207,17 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                 let total = coords_ref[i].total_done.fetch_add(delta, Ordering::SeqCst) + delta;
                 let _ = report_tx.send(Msg::Chunk { idx: i, done: total });
             };
+            // A cap this app itself is holding the connection under makes "moved
+            // nothing" the limiter's answer, not the host's, so the slow cut stays
+            // out of a paced transfer. The same rule the ramp applies to evidence.
+            let mut pc = preempt;
+            if limit.cap().is_some()
+                || global.cap().is_some()
+                || net.as_ref().is_some_and(|b| b.cap().is_some())
+                || preemptions >= MAX_PREEMPTIONS
+            {
+                pc = Preempt::default();
+            }
             match fetch_block(
                 agent,
                 &url,
@@ -2871,6 +3233,7 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                 &global,
                 net.as_deref(),
                 &mut report,
+                pc,
             ) {
                 Ok(()) => {
                     let bytes = done.saturating_sub(attempt_from);
@@ -2892,6 +3255,33 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                         let _ = tx.send(Msg::Done { idx: i });
                     }
                     break;
+                }
+                Err(FetchError::Slow { moved, ms }) => {
+                    // Not a failure: the bytes are written and the next attempt
+                    // resumes from them. `attempt` still moves so the re-roll
+                    // lands on the other device; the block's budget is untouched.
+                    let bytes = done.saturating_sub(attempt_from);
+                    let _ = tx.send(Msg::Attempt {
+                        worker: ordinal,
+                        idx: i,
+                        range_start: req_start,
+                        range_end: req_end,
+                        started_at,
+                        bytes,
+                        state: "preempted",
+                        reason: Some("slow link".into()),
+                        detail: Some(format!(
+                            "moved {} KiB in {} ms — re-rolled on a fresh connection",
+                            moved / 1024,
+                            ms
+                        )),
+                        route,
+                    });
+                    coords[i].active.store(false, Ordering::SeqCst);
+                    preemptions += 1;
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
                 Err(FetchError::Cancelled) => {
                     let bytes = done.saturating_sub(attempt_from);
@@ -2928,28 +3318,89 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                     let _ = tx.send(Msg::Restart);
                     return;
                 }
-                Err(FetchError::Retry { why, status, wait }) => {
-                    let last = attempt + 1 >= MAX_ATTEMPTS;
+                Err(FetchError::Retry { why, status, wait, connect }) => {
                     let backoff = wait.unwrap_or(Duration::from_millis(250u64 << attempt.min(4)));
+                    let mut last = attempt + 1 >= MAX_ATTEMPTS;
+                    if last && matches!(status, Some(429 | 503)) && legs < RATE_LIMIT_LEGS {
+                        legs += 1;
+                        attempt = 0;
+                        last = false;
+                    }
                     let try_no = attempt + 1;
+                    // One device answering for itself. While another route is
+                    // open, a rate limit (that address's own, with its own
+                    // Retry-After) or a handshake it could not complete sidelines
+                    // that route only; the rest of the bond keeps its width. With
+                    // every other route already sidelined the refusal is evidence
+                    // about the host, and the gate narrows as it always did.
+                    let now = now_ms();
+                    let cool_for: Option<Duration> = if agents.len() > 1
+                        && (0..agents.len()).any(|r| r != route && !health.cooling(r, now))
+                    {
+                        if matches!(status, Some(429 | 503)) {
+                            // A 429 without Retry-After still means "not this
+                            // second": 250 ms is how long a retry waits, not how
+                            // long a route should be re-admitted in.
+                            Some(backoff.max(Duration::from_millis(1_000)))
+                        } else if connect {
+                            Some(Duration::from_millis(ROUTE_SILENT_COOL_MS as u64))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cool) = cool_for {
+                        health.cool(route, now + cool.as_millis() as i64);
+                    }
+                    let label = labels.get(route).map(String::as_str).unwrap_or("this device");
                     let (chip, why_str) = match status {
                         Some(code @ (429 | 503)) => {
-                            let (previous, streams) = gate.halve();
-                            let _ = tx.send(Msg::Throttle {
-                                idx: i,
-                                status: code,
-                                streams,
-                                previous,
-                                wait_secs: backoff.as_secs(),
-                            });
-                            let noun = if streams == 1 { "stream" } else { "streams" };
-                            (
-                                format!("{code} · {streams} {noun} · {}s", backoff.as_secs()),
-                                format!(
-                                    "server answered {code}, holding {streams} {noun} for {}s",
-                                    backoff.as_secs()
-                                ),
-                            )
+                            if let Some(cool) = cool_for {
+                                let secs = cool.as_secs();
+                                let _ = tx.send(Msg::RouteCooled {
+                                    idx: i,
+                                    route,
+                                    status: code,
+                                    wait_secs: secs,
+                                });
+                                (
+                                    format!("{code} · {label} out {secs}s"),
+                                    format!(
+                                        "server answered {code} on {label}; that device sits out \
+                                         {secs}s and the rest of the bond carries the block"
+                                    ),
+                                )
+                            } else {
+                                let (previous, streams) = gate.halve();
+                                let _ = tx.send(Msg::Throttle {
+                                    idx: i,
+                                    status: code,
+                                    streams,
+                                    previous,
+                                    wait_secs: backoff.as_secs(),
+                                });
+                                if previous == streams {
+                                    // A burst of refusals is one host decision; the
+                                    // stream count already paid for it.
+                                    (
+                                        format!("{code} · wait {}s", backoff.as_secs()),
+                                        format!(
+                                            "server answered {code}, holding for {}s",
+                                            backoff.as_secs()
+                                        ),
+                                    )
+                                } else {
+                                    let noun = if streams == 1 { "stream" } else { "streams" };
+                                    (
+                                        format!("{code} · {streams} {noun} · {}s", backoff.as_secs()),
+                                        format!(
+                                            "server answered {code}, holding {streams} {noun} for {}s",
+                                            backoff.as_secs()
+                                        ),
+                                    )
+                                }
+                            }
                         }
                         Some(code) => (
                             format!("{code} · retry {try_no}/{MAX_ATTEMPTS}"),
@@ -3019,6 +3470,8 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                 bytes_left: rem,
             });
             let mut attempt = 0u32;
+            let mut legs = 0u32;
+            let mut preemptions = 0u32;
             let mut done_in_slice = 0u64;
             let slice_block = BlockSpec {
                 idx: k,
@@ -3036,12 +3489,15 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                 } else {
                     policy.route_for(ordinal, attempt, agents.len())
                 };
+                let now = now_ms();
+                let cooling = route_cooling(&health, agents.len(), now);
                 let Some(route) = open_route(
                     preferred,
                     agents.len(),
                     policy.hedges(),
                     &route_nets,
                     &networks,
+                    &cooling,
                 ) else {
                     std::thread::sleep(Duration::from_millis(TICK_POLL_MS));
                     continue;
@@ -3075,6 +3531,14 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                     let total = coords_ref[k].total_done.fetch_add(delta, Ordering::SeqCst) + delta;
                     let _ = report_tx.send(Msg::Chunk { idx: k, done: total });
                 };
+                let mut pc = preempt;
+                if limit.cap().is_some()
+                    || global.cap().is_some()
+                    || net.as_ref().is_some_and(|b| b.cap().is_some())
+                    || preemptions >= MAX_PREEMPTIONS
+                {
+                    pc = Preempt::default();
+                }
                 match fetch_block(
                     agent,
                     &url,
@@ -3090,6 +3554,7 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                     &global,
                     net.as_deref(),
                     &mut report,
+                    pc,
                 ) {
                     Ok(()) => {
                         let bytes = done_in_slice.saturating_sub(attempt_from);
@@ -3111,6 +3576,29 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                         }
                         break;
                     }
+                    Err(FetchError::Slow { moved, ms }) => {
+                        let bytes = done_in_slice.saturating_sub(attempt_from);
+                        let _ = tx.send(Msg::Attempt {
+                            worker: ordinal,
+                            idx: k,
+                            range_start: req_start,
+                            range_end: req_end,
+                            started_at,
+                            bytes,
+                            state: "preempted",
+                            reason: Some("slow link".into()),
+                            detail: Some(format!(
+                                "moved {} KiB in {} ms — re-rolled on a fresh connection",
+                                moved / 1024,
+                                ms
+                            )),
+                            route,
+                        });
+                        preemptions += 1;
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     Err(FetchError::Cancelled) => {
                         let bytes = done_in_slice.saturating_sub(attempt_from);
                         let _ = tx.send(Msg::Attempt {
@@ -3131,13 +3619,47 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                         let _ = tx.send(Msg::Restart);
                         return;
                     }
-                    Err(FetchError::Retry { why, status, wait }) => {
-                        let last = attempt + 1 >= MAX_ATTEMPTS;
+                    Err(FetchError::Retry { why, status, wait, connect }) => {
                         let backoff = wait.unwrap_or(Duration::from_millis(250u64 << attempt.min(4)));
+                        let mut last = attempt + 1 >= MAX_ATTEMPTS;
+                        if last && matches!(status, Some(429 | 503)) && legs < RATE_LIMIT_LEGS {
+                            legs += 1;
+                            attempt = 0;
+                            last = false;
+                        }
                         let try_no = attempt + 1;
-                        let chip = match status {
-                            Some(code) => format!("{code} · retry {try_no}/{MAX_ATTEMPTS}"),
-                            None => format!("retry {try_no}/{MAX_ATTEMPTS}"),
+                        // Same rule as the claim loop: a refusal from one device
+                        // of a bond sidelines that device, not the bond.
+                        let now = now_ms();
+                        let cool_for: Option<Duration> = if agents.len() > 1
+                            && (0..agents.len()).any(|r| r != route && !health.cooling(r, now))
+                        {
+                            if matches!(status, Some(429 | 503)) {
+                                Some(backoff.max(Duration::from_millis(1_000)))
+                            } else if connect {
+                                Some(Duration::from_millis(ROUTE_SILENT_COOL_MS as u64))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(cool) = cool_for {
+                            health.cool(route, now + cool.as_millis() as i64);
+                        }
+                        let chip = match (status, cool_for) {
+                            (Some(code @ (429 | 503)), Some(cool)) => {
+                                let secs = cool.as_secs();
+                                let _ = tx.send(Msg::RouteCooled {
+                                    idx: k,
+                                    route,
+                                    status: code,
+                                    wait_secs: secs,
+                                });
+                                format!("{code} · out {secs}s")
+                            }
+                            (Some(code), _) => format!("{code} · retry {try_no}/{MAX_ATTEMPTS}"),
+                            (None, _) => format!("retry {try_no}/{MAX_ATTEMPTS}"),
                         };
                         let bytes = done_in_slice.saturating_sub(attempt_from);
                         let _ = tx.send(Msg::Attempt {
@@ -3185,12 +3707,19 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
 enum FetchError {
     /// `status` is what the host answered, when it answered at all. `wait` is
     /// its own `Retry-After`; only a 429 or 503 sets it, and only those narrow
-    /// the gate.
+    /// the gate. `connect` marks a failure before any response: the socket
+    /// never reached the server, which is the one signal a tethered device with
+    /// no upstream behind it gives.
     Retry {
         why: String,
         status: Option<u16>,
         wait: Option<Duration>,
+        connect: bool,
     },
+    /// The connection is alive but moving almost nothing, so the worker cuts it
+    /// and re-rolls. Not a failure: the bytes already written are kept and the
+    /// retry does not spend the block's attempt budget.
+    Slow { moved: u64, ms: u64 },
     Restart,
     Cancelled,
 }
@@ -3201,6 +3730,16 @@ impl FetchError {
             why: e.to_string(),
             status: None,
             wait: None,
+            connect: false,
+        }
+    }
+
+    fn connect(e: impl std::fmt::Display) -> Self {
+        FetchError::Retry {
+            why: e.to_string(),
+            status: None,
+            wait: None,
+            connect: true,
         }
     }
 }
@@ -3221,6 +3760,7 @@ fn fetch_block(
     global: &Bucket,
     net: Option<&Bucket>,
     report: &mut dyn FnMut(u64),
+    preempt: Preempt,
 ) -> Result<(), FetchError> {
     let end = block.end;
     let mut req = agent
@@ -3234,7 +3774,7 @@ fn fetch_block(
     if let Some(cookie) = cookie {
         req = req.header("Cookie", cookie);
     }
-    let resp = req.call().map_err(FetchError::retry)?;
+    let resp = req.call().map_err(FetchError::connect)?;
     let status = resp.status().as_u16();
     match status {
         206 => {}
@@ -3248,6 +3788,7 @@ fn fetch_block(
                 why: "server answered 416".into(),
                 status: Some(416),
                 wait: None,
+                connect: false,
             });
         }
         429 | 503 => {
@@ -3264,6 +3805,7 @@ fn fetch_block(
                 why: format!("server answered {status}"),
                 status: Some(status),
                 wait,
+                connect: false,
             });
         }
         400..=599 => {
@@ -3271,6 +3813,7 @@ fn fetch_block(
                 why: format!("server answered {status}"),
                 status: Some(status),
                 wait: None,
+                connect: false,
             });
         }
         _ => {
@@ -3278,6 +3821,7 @@ fn fetch_block(
                 why: format!("unexpected status {status}"),
                 status: Some(status),
                 wait: None,
+                connect: false,
             })
         }
     }
@@ -3298,6 +3842,8 @@ fn fetch_block(
         None => &caps[..2],
     };
     let target_len = block.len();
+    let judge_from = Instant::now();
+    let start_off = *offset;
     loop {
         if cancel.load(Ordering::SeqCst) != RUN {
             return Err(FetchError::Cancelled);
@@ -3330,6 +3876,17 @@ fn fetch_block(
             write_at(file, &buf[..to_write], block.start + *offset).map_err(FetchError::retry)?;
             *offset += to_write as u64;
             report(to_write as u64);
+            if preempt.enabled() {
+                let remaining = match cutoff {
+                    Some(cut) => cut.load(Ordering::SeqCst).min(target_len).saturating_sub(*offset),
+                    None => target_len.saturating_sub(*offset),
+                };
+                let moved = (*offset).saturating_sub(start_off);
+                let elapsed_ms = judge_from.elapsed().as_millis() as u64;
+                if preempt_due(preempt, elapsed_ms, moved, remaining) {
+                    return Err(FetchError::Slow { moved, ms: elapsed_ms });
+                }
+            }
         }
         if let Some(cut) = cutoff {
             let max_offset = cut.load(Ordering::SeqCst);
@@ -3903,6 +4460,32 @@ fn publish(
         return Err(JobError::new("cancelled", "cancelled before publish"));
     }
     history(conn, id, "publish-preparing", json!({ "total": total }));
+    // Each step below is a second or more on a large file (a 2 GB hash is the
+    // long one). Emitting per step is what lets the trail show the stitching
+    // while it runs instead of only once the row is already finished.
+    if let Some(live) = ctx.live.as_ref() {
+        live.begin_stitch("checking", total);
+    }
+    ctx.emit(id);
+
+    // The hash calls below report bytes as they go, so the pane can show a
+    // percent and a remaining time instead of a silent "Stitching" for minutes.
+    let hash = |algo: &str, live: &Option<Arc<Live>>, id: i64| {
+        if let Some(live) = live.as_ref() {
+            live.begin_stitch("hashing", total);
+            ctx.emit(id);
+        }
+        let mut last = std::time::Instant::now();
+        super::file_digest_reporting(staging, algo, |done, _| {
+            if let Some(live) = live.as_ref() {
+                live.advance_stitch("hashing", done);
+            }
+            if last.elapsed() >= std::time::Duration::from_millis(400) {
+                last = std::time::Instant::now();
+                ctx.emit(id);
+            }
+        })
+    };
 
     // A4: the bytes on disk are the length the server announced.
     let opened = File::open(staging)?;
@@ -3927,7 +4510,8 @@ fn publish(
     let checksum = match (&row.checksum_algo, &row.checksum_hex) {
         (Some(algo), Some(expected)) if super::is_algo(algo) => {
             history(conn, id, "publish-verifying", json!({ "algo": algo }));
-            let actual = super::file_digest(staging, algo)?;
+            ctx.emit(id);
+            let actual = hash(algo, &ctx.live, id)?;
             if !actual.eq_ignore_ascii_case(expected.trim()) {
                 let _ = conn.execute(
                     "UPDATE downloads SET status = 'needs-attention', error_code = 'checksum-mismatch', \
@@ -3951,7 +4535,8 @@ fn publish(
             // Activity trail records the identity of what was published.
             if auto_verify {
                 history(conn, id, "publish-verifying", json!({ "algo": "sha256" }));
-                match super::file_digest(staging, "sha256") {
+                ctx.emit(id);
+                match hash("sha256", &ctx.live, id) {
                     Ok(digest) => history(
                         conn,
                         id,
@@ -3970,7 +4555,13 @@ fn publish(
         .query_row("SELECT filename FROM downloads WHERE id = ?1", [id], |r| r.get(0))
         .unwrap_or_else(|_| "download".to_string());
     let dest = unique_path(folder, &name);
+    if let Some(live) = ctx.live.as_ref() {
+        // Rename and zone stamp: instant next to the hash, but named so the
+        // pane does not jump back to "hashing" for the last moment.
+        live.advance_stitch("finalising", total);
+    }
     history(conn, id, "publish-finalizing", json!({ "path": dest.to_string_lossy() }));
+    ctx.emit(id);
     rename_with_retry(staging, &dest).map_err(|e| {
         JobError::new("publish-failed", format!("rename to {}: {e}", dest.display()))
     })?;
