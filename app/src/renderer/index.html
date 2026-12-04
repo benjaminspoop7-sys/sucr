@@ -166,12 +166,13 @@
 
   <div class="update-banner" id="update-banner" hidden role="status">
     <svg class="update-banner-icon" aria-hidden="true"><use href="#i-download"/></svg>
-    <div class="update-banner-body">
-      <p class="update-banner-text" id="update-banner-text"></p>
-      <div class="update-bar" id="update-banner-bar" hidden>
-        <div class="update-bar-fill" id="update-banner-fill"></div>
-      </div>
-    </div>
+    <p class="update-banner-text" id="update-banner-text"></p>
+    <span class="update-banner-progress" id="update-banner-progress" hidden>
+      <span class="update-bar" id="update-banner-bar">
+        <span class="update-bar-fill" id="update-banner-fill"></span>
+      </span>
+      <span class="update-banner-meta" id="update-banner-meta"></span>
+    </span>
     <button class="ghost update-banner-action" type="button" id="update-banner-action"></button>
     <button class="update-banner-close" type="button" id="update-banner-close"
             aria-label="Dismiss the update notice">
@@ -774,17 +775,15 @@
                   <p>
                     Check for updates reads the release feed that ships with this build and
                     compares its version with the one this build was compiled as. A newer
-                    release downloads here, inside Sucr, and installs only when you press
-                    Install — nothing replaces this build on its own.
+                    release is announced at the top of the window; it downloads inside
+                    Sucr and installs only when you press Install — nothing replaces this
+                    build on its own.
                   </p>
                 </div>
               </div>
               <div class="settings-row settings-actions">
                 <div class="settings-inline">
                   <button class="ghost" type="button" id="set-update-check">Check for updates</button>
-                  <button class="primary" type="button" id="set-update-download" hidden>Download update</button>
-                  <button class="primary" type="button" id="set-update-install" hidden>Install update</button>
-                  <button class="ghost" type="button" id="set-update-cancel" hidden>Cancel</button>
                 </div>
                 <button class="settings-quiet" type="button" id="set-update-toggle">Use a different feed</button>
               </div>
@@ -793,9 +792,6 @@
                        spellcheck="false" autocomplete="off" aria-label="Release feed address"
                        placeholder="https://…/latest.json">
                 <button class="ghost" type="button" id="set-update-save">Save feed</button>
-              </div>
-              <div class="update-bar" id="set-update-bar" hidden>
-                <div class="update-bar-fill" id="set-update-fill"></div>
               </div>
               <p class="settings-note" id="set-update-note">No update check has run yet.</p>
             </div>

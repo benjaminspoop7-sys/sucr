@@ -3124,54 +3124,38 @@ function shortClock(secs: number): string {
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
-/** "Downloading 42% · 812 KB of 1.9 MB · 1.2 MB/s · 0:03 left" — every part
- *  the server's length made knowable, and nothing invented when it did not. */
-function progressLine(p: UpdateProgress): string {
+/** "42% · 0:03 left" beside the bar. A server that sent no length still gets
+ *  a moving bar and the clock it does know, never a made-up percentage. */
+function progressMeta(p: UpdateProgress): string {
   const parts: string[] = [];
   if (p.percent !== null) parts.push(`${Math.floor(p.percent)}%`);
-  parts.push(p.total ? `${shortBytes(p.received)} of ${shortBytes(p.total)}` : shortBytes(p.received));
-  if (p.speed > 0) parts.push(`${shortBytes(p.speed)}/s`);
   if (p.eta !== null) parts.push(`${shortClock(p.eta)} left`);
-  return `Downloading ${parts.join(' · ')}`;
+  else if (p.speed > 0) parts.push(`${shortBytes(p.speed)}/s`);
+  return parts.join(' · ');
 }
 
 function renderUpdateUi(progress: UpdateProgress | null = null): void {
   const note = $<HTMLElement>('#set-update-note');
   const check = $<HTMLButtonElement>('#set-update-check');
-  const download = $<HTMLButtonElement>('#set-update-download');
-  const install = $<HTMLButtonElement>('#set-update-install');
-  const cancel = $<HTMLButtonElement>('#set-update-cancel');
-  const bar = $<HTMLElement>('#set-update-bar');
-  const fill = $<HTMLElement>('#set-update-fill');
   const banner = $<HTMLElement>('#update-banner');
   const bannerText = $<HTMLElement>('#update-banner-text');
+  const bannerProgress = $<HTMLElement>('#update-banner-progress');
   const bannerBar = $<HTMLElement>('#update-banner-bar');
   const bannerFill = $<HTMLElement>('#update-banner-fill');
+  const bannerMeta = $<HTMLElement>('#update-banner-meta');
   const bannerAction = $<HTMLButtonElement>('#update-banner-action');
 
   const version = updateReport?.latest?.replace(/^[vV]/, '') || 'the new version';
 
   check.disabled = updatePhase === 'downloading';
-  download.hidden = updatePhase !== 'available';
-  install.hidden = updatePhase !== 'ready';
-  cancel.hidden = updatePhase !== 'downloading';
-  bar.hidden = updatePhase !== 'downloading';
   note.dataset['tone'] = '';
 
-  // A server that sent no length still gets a moving bar, never a fake number.
-  const share = progress?.percent ?? null;
-  const unsure = updatePhase === 'downloading' && share === null;
-  bar.classList.toggle('is-indeterminate', unsure);
-  bannerBar.classList.toggle('is-indeterminate', unsure);
-  fill.style.width = share === null ? '40%' : `${share.toFixed(1)}%`;
-  bannerFill.style.width = fill.style.width;
-
   if (updatePhase === 'downloading') {
-    note.textContent = progress ? progressLine(progress) : `Starting the download of Sucr ${version}…`;
+    note.textContent = `Sucr ${version} is downloading — the bar sits at the top of the window.`;
   } else if (updatePhase === 'ready') {
     note.textContent = `Sucr ${version} is downloaded. Install closes Sucr and runs the setup; the new version is there next time you open it.`;
   } else if (updatePhase === 'available') {
-    note.textContent = `Version ${version} is published; this build is ${updateReport?.current ?? ''} ${BUILD_STAGE}. Download runs here, inside Sucr.`;
+    note.textContent = `Version ${version} is published; this build is ${updateReport?.current ?? ''} ${BUILD_STAGE}. Download starts from the bar at the top of the window.`;
   } else {
     note.textContent = updateReport
       ? `This build is ${updateReport.current} ${BUILD_STAGE}; the release file says ${updateReport.latest}, so there is nothing newer.`
@@ -3181,16 +3165,23 @@ function renderUpdateUi(progress: UpdateProgress | null = null): void {
   const notice = !updateDismissed && updatePhase !== 'idle';
   banner.hidden = !notice;
   if (!notice) return;
-  bannerBar.hidden = updatePhase !== 'downloading';
+
+  // A server that sent no length still gets a moving bar, never a fake number.
+  const share = progress?.percent ?? null;
+  const unsure = updatePhase === 'downloading' && share === null;
+  bannerProgress.hidden = updatePhase !== 'downloading';
+  bannerBar.classList.toggle('is-indeterminate', unsure);
+  bannerFill.style.width = share === null ? '40%' : `${share.toFixed(1)}%`;
+  bannerMeta.textContent =
+    updatePhase === 'downloading' ? (progress ? progressMeta(progress) : '') : '';
+
   bannerAction.disabled = false;
   bannerAction.className = `update-banner-action ${updatePhase === 'downloading' ? 'ghost' : 'primary'}`;
   bannerAction.textContent =
     updatePhase === 'available' ? 'Download' : updatePhase === 'downloading' ? 'Cancel' : 'Install';
   bannerText.textContent =
     updatePhase === 'downloading'
-      ? progress
-        ? progressLine(progress)
-        : `Downloading Sucr ${version}…`
+      ? `Downloading Sucr ${version}`
       : updatePhase === 'ready'
         ? `Sucr ${version} is ready to install.`
         : `Sucr ${version} is available.`;
@@ -3464,12 +3455,6 @@ settingsBodyEl.addEventListener('click', (event) => {
     toggleUpdateFeed();
   } else if (el.closest('#set-update-check')) {
     void checkForUpdate();
-  } else if (el.closest('#set-update-download')) {
-    void startUpdateDownload();
-  } else if (el.closest('#set-update-install')) {
-    void installUpdate();
-  } else if (el.closest('#set-update-cancel')) {
-    void cancelUpdateDownload();
   } else if (el.closest('#set-debug-open')) {
     void openLogFolder();
   } else if (el.closest('#set-debug-clear')) {
