@@ -3137,7 +3137,7 @@ function progressMeta(p: UpdateProgress): string {
 function renderUpdateUi(progress: UpdateProgress | null = null): void {
   const note = $<HTMLElement>('#set-update-note');
   const check = $<HTMLButtonElement>('#set-update-check');
-  const banner = $<HTMLElement>('#update-banner');
+  const banner = $<HTMLElement>('#update-band');
   const bannerText = $<HTMLElement>('#update-banner-text');
   const bannerProgress = $<HTMLElement>('#update-banner-progress');
   const bannerBar = $<HTMLElement>('#update-banner-bar');
@@ -6290,7 +6290,7 @@ async function boot(): Promise<void> {
     $<HTMLButtonElement>('#update-banner-action').addEventListener('click', bannerUpdateAction);
     $<HTMLButtonElement>('#update-banner-close').addEventListener('click', () => {
       updateDismissed = true;
-      $<HTMLElement>('#update-banner').hidden = true;
+      $<HTMLElement>('#update-band').hidden = true;
     });
     // The curve needs a clock of its own: refresh only fires when the engine has
     // something to say, and an idle minute still has to be drawn as idle.

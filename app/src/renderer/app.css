@@ -2912,31 +2912,32 @@ textarea.settings-area:focus-visible { border-color: var(--accent); outline: non
 }
 
 /* --- update notice and progress ----------------------------------------- */
-/* A small pill at the top centre of the window: a published build is worth
-   one rounded bar on every screen, not a card that covers the work. Fixed,
-   so it never shifts the shell underneath it. */
+/* The notice belongs to the page, not above it: a band under the titlebar
+   with one rounded box at the window's centre. In flow, so it pushes the
+   shell down instead of covering whatever sits at the top of it. */
+.update-band {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: 8px var(--s-4) 0;
+}
+
 .update-banner {
-  position: fixed;
-  top: 60px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 950;
   display: flex;
   align-items: center;
   gap: 8px;
   width: max-content;
-  max-width: calc(100% - var(--s-4));
+  max-width: 100%;
   padding: 4px 5px 4px 12px;
   border: var(--hairline) solid var(--border-2);
-  border-radius: var(--r-round);
+  border-radius: 10px;
   background: var(--surface-1);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
   animation: updateNoticeIn var(--dur-3) var(--e-dec);
 }
 
 @keyframes updateNoticeIn {
-  from { opacity: 0; transform: translate(-50%, -6px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
 }
 
 .update-banner-icon {

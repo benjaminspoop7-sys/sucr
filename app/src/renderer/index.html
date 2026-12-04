@@ -164,20 +164,22 @@
     </button>
   </header>
 
-  <div class="update-banner" id="update-banner" hidden role="status">
-    <svg class="update-banner-icon" aria-hidden="true"><use href="#i-download"/></svg>
-    <p class="update-banner-text" id="update-banner-text"></p>
-    <span class="update-banner-progress" id="update-banner-progress" hidden>
-      <span class="update-bar" id="update-banner-bar">
-        <span class="update-bar-fill" id="update-banner-fill"></span>
+  <div class="update-band" id="update-band" hidden>
+    <div class="update-banner" id="update-banner" role="status">
+      <svg class="update-banner-icon" aria-hidden="true"><use href="#i-download"/></svg>
+      <p class="update-banner-text" id="update-banner-text"></p>
+      <span class="update-banner-progress" id="update-banner-progress" hidden>
+        <span class="update-bar" id="update-banner-bar">
+          <span class="update-bar-fill" id="update-banner-fill"></span>
+        </span>
+        <span class="update-banner-meta" id="update-banner-meta"></span>
       </span>
-      <span class="update-banner-meta" id="update-banner-meta"></span>
-    </span>
-    <button class="ghost update-banner-action" type="button" id="update-banner-action"></button>
-    <button class="update-banner-close" type="button" id="update-banner-close"
-            aria-label="Dismiss the update notice">
-      <svg aria-hidden="true"><use href="#i-close"/></svg>
-    </button>
+      <button class="ghost update-banner-action" type="button" id="update-banner-action"></button>
+      <button class="update-banner-close" type="button" id="update-banner-close"
+              aria-label="Dismiss the update notice">
+        <svg aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
   </div>
 
   <div class="shell">
