@@ -66,27 +66,34 @@ fn read_release(body: &str) -> Option<(String, Option<String>, Option<String>)> 
             .map(str::to_string)
     };
     let version = text(&doc, "version").or_else(|| text(&doc, "tag_name"))?;
-    let url = text(&doc, "url")
-        .or_else(|| text(&doc, "download"))
-        .or_else(|| {
-            // The first asset that is an installer; a release page also carries
-            // the add-on and checksum files, and those are not what the button
-            // is for. GitHub sends a list of assets, GitLab an object holding a
-            // `links` list, so both containers are read.
-            let assets = doc.get("assets")?;
-            let list = if let Some(arr) = assets.as_array() {
-                arr.clone()
-            } else {
-                assets.get("links")?.as_array()?.clone()
-            };
-            list.iter().find_map(|a| {
-                let link = text(a, "browser_download_url")
-                    .or_else(|| text(a, "url"))
-                    .or_else(|| text(a, "direct_asset_url"));
-                link.filter(|l| l.ends_with("-setup.exe"))
-            })
+    // The first asset that is an installer; a release page also carries the
+    // add-on and checksum files, and those are not what the button is for.
+    // GitHub sends a list of assets, GitLab an object holding a `links` list,
+    // so both containers are read.
+    let asset = |doc: &Value| -> Option<String> {
+        let assets = doc.get("assets")?;
+        let list = if let Some(arr) = assets.as_array() {
+            arr.clone()
+        } else {
+            assets.get("links")?.as_array()?.clone()
+        };
+        list.iter().find_map(|a| {
+            let link = text(a, "browser_download_url")
+                .or_else(|| text(a, "url"))
+                .or_else(|| text(a, "direct_asset_url"));
+            link.filter(|l| l.ends_with("-setup.exe"))
         })
-        .or_else(|| text(&doc, "html_url"));
+    };
+    // A document carrying an assets list is GitHub/GitLab, and its own `url` is
+    // the API address of the release document — not a file. Downloading that
+    // address saved the release JSON as an installer, so there the list decides
+    // and the top-level `url` is never consulted.
+    let url = if doc.get("assets").is_some() {
+        asset(&doc)
+    } else {
+        text(&doc, "download").or_else(|| text(&doc, "url"))
+    }
+    .or_else(|| text(&doc, "html_url"));
     let notes = text(&doc, "notes").or_else(|| text(&doc, "body"));
     Some((version, url, notes))
 }
@@ -405,6 +412,15 @@ fn fetch(url: &str, part: &Path, cancel: &AtomicBool, app: &AppHandle) -> Result
     }
     file.flush()
         .map_err(|e| format!("The installer file could not be closed: {e}"))?;
+    // A feed mistake must not reach ShellExecute as a "16-bit application": an
+    // installer is a Windows image, so its first two bytes are MZ. Anything
+    // else (JSON, an HTML page, a redirect snippet) is refused here, with the
+    // file already removed by the caller.
+    let mut head = [0u8; 2];
+    let magic = File::open(part).and_then(|mut f| f.read_exact(&mut head));
+    if magic.is_err() || &head != b"MZ" {
+        return Err("The download link did not serve an installer.".into());
+    }
     let _ = app.emit("update:progress", progress(received, total, speed));
     Ok(received)
 }
@@ -480,6 +496,28 @@ mod tests {
 
         assert!(read_release("{}").is_none());
         assert!(read_release("<html>").is_none());
+    }
+
+    #[test]
+    fn a_release_documents_own_url_is_never_the_file() {
+        // The GitHub API's release object carries `url` — the address of the
+        // document itself. Downloading it saved 4 KiB of JSON as an installer
+        // (Windows then called it a 16-bit application). The assets list decides.
+        let gh = read_release(
+            r#"{"tag_name":"v0.1.4","url":"https://api.github.com/repos/o/r/releases/1",
+                 "assets":[{"name":"Sucr_0.1.4_x64-setup.exe",
+                            "browser_download_url":"https://h/x/Sucr_0.1.4_x64-setup.exe"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(gh.1.as_deref(), Some("https://h/x/Sucr_0.1.4_x64-setup.exe"));
+        // No installer asset: the release page is the next best answer, never
+        // the API document.
+        let bare = read_release(
+            r#"{"tag_name":"v0.1.4","url":"https://api.github.com/repos/o/r/releases/1",
+                 "html_url":"https://github.com/o/r/releases/tag/v0.1.4","assets":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.1.as_deref(), Some("https://github.com/o/r/releases/tag/v0.1.4"));
     }
 
     /// The built-in feed is what the button uses with no saved setting, so it has

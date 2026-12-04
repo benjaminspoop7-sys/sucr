@@ -4,11 +4,11 @@
 
 <h1 align="center">Sucr</h1>
 
-<p align="center"><strong>Sucr 0.1.4 (Alpha)</strong> — a multi-tether download manager for Windows: turn on more than one network and one file leaves across all of them, every chunk tagged by the adapter that carried it.</p>
+<p align="center"><strong>Sucr 0.1.5 (Alpha)</strong> — a multi-tether download manager for Windows: turn on more than one network and one file leaves across all of them, every chunk tagged by the adapter that carried it.</p>
 
 Sucr is a single native executable (Tauri 2 + WebView2, no Electron) of about 4.7 MB. It does not ship a browser engine, a background service, or an installer that runs at boot.
 
-> **Alpha.** This is 0.1.4 of the Alpha stage. The feature set can change between releases.
+> **Alpha.** This is 0.1.5 of the Alpha stage. The feature set can change between releases.
 
 ![Sucr downloading a file](docs/screenshots/downloads.png)
 
@@ -68,7 +68,7 @@ This is one box, one target, on one day. The gain scales with the spare capacity
 
 ## Install
 
-1. Open [Releases](https://github.com/benjaminspoop7-sys/sucr/releases/latest) and download `Sucr_0.1.4_x64-setup.exe`.
+1. Open [Releases](https://github.com/benjaminspoop7-sys/sucr/releases/latest) and download `Sucr_0.1.5_x64-setup.exe`.
 2. Run it. It installs per-user (no administrator prompt) into `%LOCALAPPDATA%\Sucr`.
 3. The build is unsigned, so Windows SmartScreen will warn you: **More info → Run anyway**.
 
