@@ -376,41 +376,79 @@ const rowFacts = (row) => ({
   errorHint: row.errorHint,
 });
 
-function closePanel(tabId) {
-  const st = panels.get(tabId);
+// Panel delivery sinks. A tab works when the engine can address one —
+// Chromium always can. Zen's MV3 background gets no sender.tab and an empty
+// tabs.query({}), so there the only channel back to the page is the port the
+// content script opens on load.
+const ports = new Map(); // sid -> port named page:<sid>
+const pageSids = new Map(); // page url -> sid of the content script living there
+
+api.runtime.onConnect.addListener((port) => {
+  const m = /^page:(.+)$/.exec(port.name || '');
+  if (!m) return;
+  ports.set(m[1], port);
+  port.onDisconnect.addListener(() => { if (ports.get(m[1]) === port) ports.delete(m[1]); });
+});
+
+function tabSink(tabId) {
+  return { key: `t:${tabId}`, send: (m) => api.tabs.sendMessage(tabId, m).catch(() => {}) };
+}
+
+function portSink(sid) {
+  const p = sid ? ports.get(sid) : null;
+  if (!p) return null;
+  return { key: `p:${sid}`, send: (m) => { try { p.postMessage(m); } catch { /* page gone */ } return Promise.resolve(); } };
+}
+
+function sinkFor(tabId, sid) {
+  if (tabId != null) return tabSink(tabId);
+  return portSink(sid);
+}
+
+function normSink(s) {
+  if (!s) return null;
+  return typeof s === 'object' ? s : tabSink(s);
+}
+
+function closePanel(s) {
+  const k = normSink(s);
+  if (!k) return;
+  const st = panels.get(k.key);
   if (st) clearTimeout(st.timer);
-  panels.delete(tabId);
+  panels.delete(k.key);
 }
 
-function openPanel(tabId, id, filename, totalBytes, phase, session) {
-  if (tabId == null) return;
-  closePanel(tabId);
-  const st = { id: id == null ? null : id, timer: 0, deadline: Date.now() + 180_000 };
-  panels.set(tabId, st);
-  api.tabs.sendMessage(tabId, { op: 'sucr-panel', id: st.id, filename: filename || '', totalBytes: totalBytes == null ? null : totalBytes, phase, session: session || null }).catch(() => {});
-  if (st.id != null) pollPanel(tabId);
+function openPanel(s, id, filename, totalBytes, phase, session) {
+  const sink = normSink(s);
+  if (!sink) return;
+  closePanel(sink);
+  const st = { id: id == null ? null : id, timer: 0, deadline: Date.now() + 180_000, sink };
+  panels.set(sink.key, st);
+  sink.send({ op: 'sucr-panel', id: st.id, filename: filename || '', totalBytes: totalBytes == null ? null : totalBytes, phase, session: session || null });
+  if (st.id != null) pollPanel(sink.key);
 }
 
-function pollPanel(tabId) {
-  const st = panels.get(tabId);
+function pollPanel(key) {
+  const st = panels.get(key);
   if (!st || st.id == null) return;
   st.timer = setTimeout(async () => {
-    if (!panels.has(tabId)) return;
+    if (!panels.has(key)) return;
     const out = await call(`/status?id=${st.id}`, undefined, { wake: false });
     const row = out.ok && out.body && out.body.row;
     if (row) {
-      api.tabs.sendMessage(tabId, { op: 'sucr-panel-row', row: rowFacts(row) }).catch(() => {});
+      st.sink.send({ op: 'sucr-panel-row', row: rowFacts(row) });
       const running = row.status === 'queued' || row.status === 'downloading' || row.status === 'paused';
-      if (running && Date.now() < st.deadline) pollPanel(tabId);
+      if (running && Date.now() < st.deadline) pollPanel(key);
     } else if (Date.now() < st.deadline) {
-      pollPanel(tabId);
+      pollPanel(key);
     }
   }, 1_000);
 }
 
-function panelError(tabId, code, message) {
-  if (tabId != null && panels.has(tabId)) {
-    api.tabs.sendMessage(tabId, { op: 'sucr-panel-row', row: { status: 'needs-attention', errorCode: code, errorHint: message } }).catch(() => {});
+function panelError(s, code, message) {
+  const k = normSink(s);
+  if (k && panels.has(k.key)) {
+    panels.get(k.key).sink.send({ op: 'sucr-panel-row', row: { status: 'needs-attention', errorCode: code, errorHint: message } });
     return true;
   }
   return false;
@@ -585,7 +623,8 @@ async function take({ url, filename, referer, tabUrl, ua: pageUa, audioUrl, cook
 // A forced take (Ctrl on an archive link) answers to nobody: not the site
 // stand-down, not the probe's browser fallback — Sucr takes the link or the
 // toast says why.
-async function offer({ url, filename, referer, tabUrl, tabId, ua, force }) {
+async function offer({ url, filename, referer, tabUrl, tabId, sid, ua, force }) {
+  const sink = sinkFor(tabId, sid);
   if (!/^https?:/i.test(url || '')) {
     return { ok: false, body: { code: 'scheme', message: 'only http and https links can be captured' } };
   }
@@ -596,7 +635,7 @@ async function offer({ url, filename, referer, tabUrl, tabId, ua, force }) {
     if (force) {
       const idn = mergeIdentity(rideFor(url), await identityFor(url, referer, ua));
       const out = await take({ url, filename, referer, tabUrl, ua: idn.ua, cookie: idn.cookie });
-      if (out.ok) openPanel(tabId, out.body && out.body.id, baseName(filename), null, 'take', out.ride);
+      if (out.ok) openPanel(sink, out.body && out.body.id, baseName(filename), null, 'take', out.ride);
       return out;
     }
     // Ask with the browser's own identity, so a session-gated file is not
@@ -607,28 +646,29 @@ async function offer({ url, filename, referer, tabUrl, tabId, ua, force }) {
     const refused = probe.status === 200 && probe.body && probe.body.ok === false;
     if (!refused) {
       const out = await take({ url, filename, referer, tabUrl, ua: idn.ua, cookie: idn.cookie });
-      if (out.ok) openPanel(tabId, out.body && out.body.id, baseName(filename), probe.body && probe.body.totalBytes, 'take', out.ride);
+      if (out.ok) openPanel(sink, out.body && out.body.id, baseName(filename), probe.body && probe.body.totalBytes, 'take', out.ride);
       return out;
     }
   }
-  return fromBrowser({ url, referer, tabId, filename });
+  return fromBrowser({ url, referer, tabId, filename, sid });
 }
 
 // The chip's own toast answers the click; the verdict on a browser-fetched
 // file arrives seconds later, when the pointer is long gone. Say it in the
 // page anyway: a silent failure is the complaint this add-on exists to end.
-function sayTab(tabId, text, bad) {
+function sayTab(s, text, bad) {
   // An open panel already carries the verdict; a toast on top would say it twice.
-  if (tabId == null || panels.has(tabId)) return;
-  api.tabs.sendMessage(tabId, { op: 'sucr-say', text, bad }).catch(() => {});
+  const k = normSink(s);
+  if (!k || panels.has(k.key)) return;
+  k.send({ op: 'sucr-say', text, bad });
 }
 
 // A failed browser leg is a notice, never a silent no-op. The panel carries
 // the verdict when one is open; otherwise the page gets a toast.
-function browserFailed(tabId, code, message) {
+function browserFailed(s, code, message) {
   api.action.setBadgeText({ text: '!' });
   api.action.setBadgeBackgroundColor({ color: '#a4441f' });
-  if (!panelError(tabId, code, message)) sayTab(tabId, 'Sucr could not take this file', true);
+  if (!panelError(s, code, message)) sayTab(s, 'Sucr could not take this file', true);
 }
 
 // The browser wrote the file; hand it to Sucr and answer in the page.
@@ -644,18 +684,18 @@ async function adoptDone(item, tabId) {
 
 // Watch a browser download to completion, then adopt it. Shared by the adopt
 // mode, the chip's session-link fallback and intercept's probe refusal.
-function watchAdopt(item, tabId) {
+function watchAdopt(item, tabId, sid) {
   const onChanged = (delta) => {
     if (delta.id !== item.id || !delta.state) return;
     if (delta.state.current === 'interrupted') {
       api.downloads.onChanged.removeListener(onChanged);
       record({ ok: false, mode: 'adopt', url: item.url, code: 'browser-failed', message: 'the browser could not finish this file' });
-      browserFailed(tabId, 'browser-failed', 'the browser could not finish this file');
+      browserFailed(sinkFor(tabId, sid), 'browser-failed', 'the browser could not finish this file');
       return;
     }
     if (delta.state.current !== 'complete') return;
     api.downloads.onChanged.removeListener(onChanged);
-    searchOne(item.id).then((live) => { if (live) adoptDone(live, tabId); });
+    searchOne(item.id).then((live) => { if (live) adoptDone(live, tabId, sid); });
   };
   api.downloads.onChanged.addListener(onChanged);
   // Catch a download that finished between creation and this listener.
@@ -667,16 +707,70 @@ function watchAdopt(item, tabId) {
   });
 }
 
+// --- attachment navigations (Gecko) -----------------------------------------
+//
+// Firefox hands a blocking listener the response headers before the download
+// machinery (and its Save dialog) starts. A navigation answered with
+// `Content-Disposition: attachment` is exactly that download — even when the
+// URL carries no file extension at all — so the URL is taken here and the
+// navigation is cancelled: the browser never starts its own transfer. Only
+// GET: a POST-built file cannot be replayed by Sucr's GET, so that stays with
+// the browser. Chromium MV3 has no blocking webRequest; there the click
+// heuristic in content.js is what keeps the dialog away.
+let attachmentAt = new Map(); // "tab url" -> at, so a repeat of one click is not taken twice
+if (GEO && api.webRequest && api.webRequest.onHeadersReceived) {
+  const onAttachment = (d) => {
+    if (!settings.enabled || !(d.tabId >= 0) || !/^GET$/i.test(d.method || 'GET')) return {};
+    const url = d.url;
+    if (!/^https?:/i.test(url) || siteOff(url)) return {};
+    const cd = (d.responseHeaders || []).find((h) => h.name.toLowerCase() === 'content-disposition');
+    if (!cd || !/^\s*attachment/i.test(cd.value || '')) return {};
+    const key = d.tabId + ' ' + url;
+    const at = attachmentAt.get(key) || 0;
+    if (Date.now() - at < 5_000) return {};
+    if (attachmentAt.size > 100) attachmentAt = new Map();
+    attachmentAt.set(key, Date.now());
+    const referer = d.originUrl || undefined;
+    (async () => {
+      const idn = mergeIdentity(rideFor(url), await identityFor(url, referer));
+      const out = await take({ url, referer, ua: idn.ua, cookie: idn.cookie });
+      if (out.ok) {
+        openPanel(sinkFor(d.tabId, lastClick && lastClick.sid), out.body && out.body.id, baseName(out.body && out.body.filename) || baseName(new URL(url).pathname), null, 'take', out.ride);
+      } else {
+        browserFailed(sinkFor(d.tabId, lastClick && lastClick.sid), (out.body && out.body.code) || 'take', (out.body && out.body.message) || 'Sucr refused this file');
+      }
+    })().catch(() => {});
+    return { cancel: true };
+  };
+  try {
+    api.webRequest.onHeadersReceived.addListener(
+      onAttachment,
+      { urls: ['http://*/*', 'https://*/*'], types: ['main_frame', 'sub_frame'] },
+      ['blocking', 'responseHeaders'],
+    );
+  } catch {
+    /* no blocking webRequest here: the click heuristic still covers file links */
+  }
+}
+
+// Zen's MV3 background receives content-script messages without sender.tab
+// (envType content_child, windowId+url only) and tabs.query({}) returns an
+// empty list there, so no tab can be recovered; the port sink is that case.
+function tabFor(sender) {
+  return sender && sender.tab && sender.tab.id != null ? sender.tab.id : null;
+}
+
 // Let the browser download it, then adopt the file it wrote. The download is
 // ours, so `onCreated` skips it; completion is watched here instead.
-async function fromBrowser({ url, referer, tabId, filename }) {
+async function fromBrowser({ url, referer, tabId, sid, filename }) {
+  const sink = sinkFor(tabId, sid);
   let id;
   // A download this add-on starts is still a browser download, and onCreated
   // fires for it before `download` resolves the id. The URL is the only handle
   // available at that moment, so the listener below skips anything matching it
   // rather than taking the same link a second time.
   adoptArmed = { url, at: Date.now() };
-  openPanel(tabId, null, baseName(filename), null, 'browser');
+  openPanel(sink, null, baseName(filename), null, 'browser');
   const name = safeDownloadName(filename);
   try {
     // saveAs:false keeps the browser from asking where to put the file, even
@@ -688,14 +782,14 @@ async function fromBrowser({ url, referer, tabId, filename }) {
     adoptArmed = null;
     const message = String((e && e.message) || e);
     record({ ok: false, mode: 'adopt', url, code: 'browser-refused', message });
-    browserFailed(tabId, 'browser-refused', message);
+    browserFailed(sink, 'browser-refused', message);
     return { ok: false, body: { code: 'browser-refused', message } };
   }
-  watchAdopt({ id, url }, tabId);
+  watchAdopt({ id, url }, tabId, sid);
   return { ok: true, pending: true, body: { mode: 'adopt' } };
 }
 
-async function intercept(item, tabId) {
+async function intercept(item, tabId, sid) {
   if (!settings.enabled) return;
   const url = item.finalUrl || item.url;
   if (!/^https?:/i.test(url)) return;
@@ -711,12 +805,22 @@ async function intercept(item, tabId) {
     if (tabId == null) {
       const c = clickFor(url);
       if (c) tabId = c.tabId;
-      else { const [live] = await api.downloads.search({ id: item.id }); if (live && live.tabId != null) tabId = live.tabId; }
+      else {
+        const [live] = await api.downloads.search({ id: item.id });
+        if (live && live.tabId != null) tabId = live.tabId;
+      }
+      // Firefox's DownloadItem carries no tabId, and a redirect can break the
+      // exact-URL match; the most recent click within the window is the tab
+      // that asked, and the panel belongs there.
+      if (tabId == null && lastClick && Date.now() - lastClick.at < 6_000) tabId = lastClick.tabId;
     }
+    const click = clickFor(url) || (lastClick && Date.now() - lastClick.at < 6_000 ? lastClick : null);
+    const sidHere = sid || (click && click.sid) || pageSids.get(String(item.referrer || '')) || null;
+    const sink = sinkFor(tabId, sidHere);
     const refused = probe.status === 200 && probe.body && probe.body.ok === false;
     if (refused) {
-      openPanel(tabId, null, baseName(item.filename) || baseName(url.split('?')[0]), probe.body && probe.body.totalBytes, 'browser');
-      watchAdopt(item, tabId);
+      openPanel(sink, null, baseName(item.filename) || baseName(url.split('?')[0]), probe.body && probe.body.totalBytes, 'browser');
+      watchAdopt(item, tabId, sidHere);
       return;
     }
     const out = await take({ url: item.url, filename: baseName(item.filename) || (probe.body && probe.body.filename) || '', referer: item.referrer, ua: idn.ua, cookie: idn.cookie });
@@ -746,15 +850,15 @@ async function intercept(item, tabId) {
       try { await api.downloads.erase({ id: item.id }); } catch {}
       badge('↓', '#2f7d4f');
       setTimeout(() => badge(recent.filter((r) => r.ok).length ? String(recent.filter((r) => r.ok).length) : '', '#2f7d4f'), 1600);
-      openPanel(tabId, id, baseName(item.filename) || (probe.body && probe.body.filename) || '', probe.body && probe.body.totalBytes, 'take');
+      openPanel(sink, id, baseName(item.filename) || (probe.body && probe.body.filename) || '', probe.body && probe.body.totalBytes, 'take');
     } else {
-      sayTab(tabId, (out.body && out.body.message) || 'Sucr refused this one', true);
+      sayTab(sink, (out.body && out.body.message) || 'Sucr refused this one', true);
     }
     return;
   }
 
   if (settings.mode === 'adopt') {
-    watchAdopt(item, tabId);
+    watchAdopt(item, tabId, sid);
     return;
   }
 
@@ -1045,7 +1149,7 @@ async function runRetry() {
   const keep = [];
   for (const job of jobs) {
     if (Date.now() - (job.addedAt || 0) > RETRY_MAX_AGE_MS) {
-      sayTab(job.tabId, 'Sucr stopped watching that quality — the gate never opened', true);
+      sayTab(sinkFor(job.tabId, job.sid), 'Sucr stopped watching that quality — the gate never opened', true);
       continue;
     }
     const res = await ytRowOpen(job);
@@ -1069,8 +1173,8 @@ async function runRetry() {
         referer: job.referer,
       });
       if (out.ok) {
-        openPanel(job.tabId, out.body && out.body.id, baseName(out.body && out.body.filename), null, 'take', out.ride);
-        sayTab(job.tabId, 'Sucr caught the window — taking ' + (job.filename || 'that quality'), false);
+        openPanel(sinkFor(job.tabId, job.sid), out.body && out.body.id, baseName(out.body && out.body.filename), null, 'take', out.ride);
+        sayTab(sinkFor(job.tabId, job.sid), 'Sucr caught the window — taking ' + (job.filename || 'that quality'), false);
         continue;
       }
       keep.push(job); // the Take refused (app not running, site off): keep watching.
@@ -1120,7 +1224,7 @@ api.downloads.onCreated.addListener(async (item) => {
   // click that caused it carries the same flag for the window after keyup.
   if (altDown || (click && click.alt)) return;
   if (siteOff(item.finalUrl || item.url)) return;
-  intercept(item, click && click.tabId).catch((e) => console.warn('sucr capture:', e));
+  intercept(item, click && click.tabId, click && click.sid).catch((e) => console.warn('sucr capture:', e));
 });
 
 // A download that begins while the browser is still starting can beat this
@@ -1187,8 +1291,14 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, settings, sites, door: live, recent, id: api.runtime.id });
         break;
       }
+      case 'page-open': {
+        if (pageSids.size > 200) pageSids.clear();
+        pageSids.set(String(msg.url || ''), String(msg.sid || ''));
+        sendResponse({ ok: true });
+        break;
+      }
       case 'page-click': {
-        lastClick = { url: msg.url, tabId: sender.tab && sender.tab.id, alt: !!msg.alt, at: Date.now() };
+        lastClick = { url: msg.url, tabId: sender.tab && sender.tab.id, sid: msg.sid || null, alt: !!msg.alt, at: Date.now() };
         sendResponse({ ok: true });
         break;
       }
@@ -1205,7 +1315,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
       case 'panel-close': {
-        closePanel(sender.tab && sender.tab.id);
+        closePanel(sinkFor(sender.tab && sender.tab.id, msg.sid));
         sendResponse({ ok: true });
         break;
       }
@@ -1230,7 +1340,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         break;
       }
       case 'take': {
-        const tabId = sender.tab && sender.tab.id;
+        const tabId = tabFor(sender);
+        const sink = sinkFor(tabId, msg.sid);
         // A DASH pair is one hand-off: the picture's link and its sound go to
         // Sucr together, and the engine fetches and joins both under a single
         // row. Probing or falling back to the browser here would split it back
@@ -1244,12 +1355,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             sendResponse({ ok: false, body: { code: 'site-off', message: 'Sucr is standing down on this site' } });
             break;
           }
-          const out = await take({ url: msg.url, filename: msg.filename, audioUrl: msg.audioUrl, referer: msg.referer, ua: msg.ua, tabUrl: sender.tab && sender.tab.url });
-          if (out.ok) openPanel(tabId, out.body && out.body.id, baseName(msg.filename), null, 'take', out.ride);
+          const out = await take({ url: msg.url, filename: msg.filename, audioUrl: msg.audioUrl, referer: msg.referer, ua: msg.ua, tabUrl: (sender.tab && sender.tab.url) || sender.url });
+          if (out.ok) openPanel(sink, out.body && out.body.id, baseName(msg.filename), null, 'take', out.ride);
           sendResponse(out);
           break;
         }
-        const out = await offer({ url: msg.url, filename: msg.filename, referer: msg.referer, ua: msg.ua, tabUrl: sender.tab && sender.tab.url, tabId, force: !!msg.force });
+        const out = await offer({ url: msg.url, filename: msg.filename, referer: msg.referer, ua: msg.ua, tabUrl: (sender.tab && sender.tab.url) || sender.url, tabId, sid: msg.sid, force: !!msg.force });
         sendResponse(out);
         break;
       }
@@ -1303,6 +1414,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           outName: msg.outName,
           referer: msg.referer,
           tabId: sender.tab && sender.tab.id,
+          sid: msg.sid || null,
           addedAt: Date.now(),
         });
         await setJobs(clean);

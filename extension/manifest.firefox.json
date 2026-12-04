@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sucr Capture",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "description": "Hands a page's files to Sucr. Cancels nothing until Sucr has taken the file.",
   "browser_specific_settings": {
     "gecko": {
@@ -17,7 +17,8 @@
     "activeTab",
     "scripting",
     "alarms",
-    "webRequest"
+    "webRequest",
+    "webRequestBlocking"
   ],
   "host_permissions": ["http://127.0.0.1/*", "https://*.googlevideo.com/*", "https://www.youtube.com/*", "<all_urls>"],
   "content_scripts": [

@@ -1,14 +1,29 @@
 // The in-page affordances: a grabber over playing video and the file info panel
-// that answers a capture. Downloads are taken silently in the background; there
-// is no per-link button. Ctrl + click on an archive link forces a take, and Alt
-// is the prevent key: held Alt means the browser keeps the file. Nothing is read
-// from the page; each affordance carries one URL and one referer, both of which
-// the page already knows.
+// that answers a capture. A click on a link that is itself a file (an archive,
+// installer, document or stream, or any link marked `download`) is taken by
+// Sucr from the click itself, so the browser never starts a download of its own
+// and its Save dialog never stands between the click and the file. Held Alt
+// means the browser keeps the file; Ctrl + click on an archive link forces a
+// take even on a stood-down site. Nothing is read from the page; each
+// affordance carries one URL and one referer, both of which the page already
+// knows.
 (() => {
   if (window.__sucrChip) return;
   window.__sucrChip = true;
 
   const api = typeof browser !== 'undefined' ? browser : chrome;
+
+  // This page's address for panel delivery. Zen's MV3 background receives no
+  // sender.tab and tabs.query({}) comes back empty, so the panel cannot be
+  // addressed by tab id there; the port stays open for the page's lifetime and
+  // the background sends this capture's panel notes over it instead.
+  const sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  let pagePort = null;
+  try { pagePort = api.runtime.connect({ name: 'page:' + sid }); } catch { /* no port: tab-addressed panels still work */ }
+  // A download the browser starts on its own (an attachment navigation with no
+  // click in it) carries this page as its referrer; the background resolves the
+  // panel sink for such a file through this announcement.
+  api.runtime.sendMessage({ op: 'page-open', sid, url: location.href }).catch(() => {});
 
   // Manifests the background sniffed for this tab (HLS/DASH), href -> true.
   // The grabber lists these; the toast names the file so a page without an
@@ -387,19 +402,31 @@
     if (e.key === 'Alt') api.runtime.sendMessage({ op: 'keys', alt: false }).catch(() => {});
   }, true);
 
-  // Attribute the click that caused a download, so the verdict and the file
-  // info panel land in the tab that asked. The click itself is never touched:
-  // a normal click downloads normally, and the background decides who takes it.
-  // The exception is the force key: Ctrl + left click on an archive link takes
-  // the href straight from the link and keeps the browser out of it — no
-  // navigation, no download of its own, no reliance on the site ever
-  // triggering one. It answers to the global toggle only, not the per-site
-  // stand-down, because the click itself is the user's override. Alt stays the
-  // opposite gesture: the browser keeps the file.
+  // A link that is itself a file hands its click to Sucr before the browser
+  // starts its own download. The click is the last moment earlier than the
+  // browser's machinery: once the browser begins a download, the Save dialog
+  // (on a browser that asks where to save) sits between the click and the
+  // download event the add-on listens for, so the file only reached Sucr after
+  // the user answered it. Taking the href here means the browser never starts
+  // a download at all — the same one-hop route the video grabber uses.
+  // Alt keeps its meaning: held Alt means the browser keeps the file. Modified
+  // clicks (new tab, save link) keep the browser's own behaviour, and so does
+  // a site stood down in the add-on: nothing is swallowed where Sucr would not
+  // take the file anyway.
   const ARCHIVE_EXT = /\.(iso|img|zip|rar|7z|tar|gz|xz|zst|bz2|bz|tgz|tbz2|txz|cab)$/i;
+  // Formats a click is meant to download rather than render. Pages, images and
+  // PDFs stay with the browser unless the link itself says `download`.
+  const FILE_EXT = /\.(iso|img|zip|rar|7z|tar|gz|xz|zst|bz2|bz|tgz|tbz2|txz|cab|exe|msi|msix|apk|dmg|pkg|deb|rpm|appimage|docx?|xlsx?|pptx?|odt|ods|odp|rtf|epub|mobi|azw3|cbz|cbr|mp4|m4v|webm|mkv|mov|avi|mpg|mpeg|flv|wmv|m4a|mp3|opus|ogg|oga|flac|wav|aac|srt|vtt|ass|nfo)$/i;
   function archiveHref(href) {
     try {
       return ARCHIVE_EXT.test(new URL(href).pathname);
+    } catch {
+      return false;
+    }
+  }
+  function fileHref(href) {
+    try {
+      return FILE_EXT.test(new URL(href).pathname);
     } catch {
       return false;
     }
@@ -410,26 +437,53 @@
     const link = e.target && e.target.closest && e.target.closest('a[href]');
     if (!link) return;
     const href = absolute(link.getAttribute('href'));
-    if (!href) return;
+    if (!href) return; // in-page anchors, blob:, data: — nothing Sucr can fetch
+    // The force key answers to the global toggle only, not the per-site
+    // stand-down, because the click itself is the user's override.
     if (e.button === 0 && e.ctrlKey && !e.altKey && archiveHref(href)) {
       e.preventDefault();
       e.stopPropagation();
       take(href, link, undefined, true);
       return;
     }
-    api.runtime.sendMessage({ op: 'page-click', url: href, alt: !!e.altKey }).catch(() => {});
+    if (enabled && e.button === 0 && !e.altKey && !e.shiftKey && !e.metaKey && !e.ctrlKey &&
+        (link.hasAttribute('download') || fileHref(href))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const named = (link.getAttribute('download') || '').trim();
+      take(href, link, named || nameOf(href));
+      return;
+    }
+    // Anything left keeps the browser's behaviour; the message only attributes
+    // the click, so a download the browser still starts lands in this tab.
+    api.runtime.sendMessage({ op: 'page-click', url: href, alt: !!e.altKey, sid }).catch(() => {});
   }, true);
+
+  // A message to a just-slept service worker can be rejected before it is
+  // delivered ("Receiving end does not exist"), which used to swallow a click
+  // silently. Retry exactly that case once; a closed port means the message did
+  // reach the worker and a retry would take the same file twice.
+  async function ask(msg) {
+    msg.sid = sid;
+    try {
+      return await api.runtime.sendMessage(msg);
+    } catch (e) {
+      const text = String((e && e.message) || e);
+      if (!/Receiving end does not exist/i.test(text)) return null;
+      await new Promise((r) => setTimeout(r, 500));
+      try {
+        return await api.runtime.sendMessage(msg);
+      } catch {
+        return null;
+      }
+    }
+  }
 
   async function take(u, el, fname, force) {
     if (!u || (!enabled && !force)) return;
     const anchor = el;
     sayAnchor = anchor;
-    let out = null;
-    try {
-      out = await api.runtime.sendMessage({ op: 'take', url: u, filename: fname || nameOf(u), referer: location.href, ua: navigator.userAgent, force: !!force });
-    } catch {
-      out = null;
-    }
+    const out = await ask({ op: 'take', url: u, filename: fname || nameOf(u), referer: location.href, ua: navigator.userAgent, force: !!force });
     const ok = !!(out && out.ok);
     const code = out && out.body && out.body.code;
     // A yes opens the file info panel in this tab; only a refusal needs a toast.
@@ -483,9 +537,7 @@
   async function takeMerged(video, audio, anchor, lang) {
     if (!enabled) return;
     sayAnchor = anchor;
-    let out = null;
-    try {
-      out = await api.runtime.sendMessage({
+    const out = await ask({
         op: 'take',
         url: video.url,
         filename: withLanguage(mergedName(video), lang),
@@ -493,9 +545,6 @@
         referer: location.href,
         ua: navigator.userAgent,
       });
-    } catch {
-      out = null;
-    }
     // A yes opens the file info panel on the row that is doing both streams;
     // only a refusal that never reached the panel needs a toast.
     if (!(out && out.ok)) {
@@ -1010,6 +1059,7 @@
             try {
               out = await api.runtime.sendMessage({
                 op: 'retry',
+                sid,
                 videoId,
                 itag: c.itag,
                 filename: c.filename,
@@ -1124,7 +1174,8 @@
     clearTimeout(panelTimer);
     panel.removeAttribute('data-shown');
     panel.removeAttribute('data-bad');
-    if (notify) api.runtime.sendMessage({ op: 'panel-close' }).catch(() => {});
+    host.removeAttribute('data-panel');
+    if (notify) api.runtime.sendMessage({ op: 'panel-close', sid }).catch(() => {});
   }
 
   function showPanel(msg) {
@@ -1144,6 +1195,9 @@
     pBar.style.width = '0%';
     if (msg.id == null) pBar.setAttribute('data-ind', '');
     panel.setAttribute('data-shown', '');
+    // The panel is inside a closed shadow; this mirror on the light-DOM host
+    // lets anything outside say whether a capture panel is up.
+    host.setAttribute('data-panel', '');
   }
 
   function panelRow(row) {
@@ -1184,13 +1238,16 @@
   pClose.addEventListener('click', () => hidePanel(true));
 
   // The background's verdicts: a toast when no panel is open, the panel itself
-  // for a capture this tab asked for.
-  api.runtime.onMessage.addListener((msg) => {
+  // for a capture this tab asked for. They arrive by tab (Chromium) or on this
+  // page's own port (Zen, where the background cannot address tabs).
+  function fromBackground(msg) {
     if (!msg) return;
     if (msg.op === 'sucr-say') say(String(msg.text || ''), null, !!msg.bad);
     else if (msg.op === 'sucr-panel') showPanel(msg);
     else if (msg.op === 'sucr-panel-row') panelRow(msg.row);
-  });
+  }
+  api.runtime.onMessage.addListener(fromBackground);
+  if (pagePort) pagePort.onMessage.addListener(fromBackground);
 
   document.documentElement.appendChild(host);
 })();
