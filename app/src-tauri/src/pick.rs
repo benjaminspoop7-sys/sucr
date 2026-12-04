@@ -54,6 +54,53 @@ pub fn open(_path: &std::path::Path) -> Result<(), i32> {
     Err(-1)
 }
 
+/// Show a file in its folder: Explorer opens the containing folder with the
+/// file selected. `SHOpenFolderAndSelectItems` is the shell's own verb for
+/// this, and it goes through the running Explorer — spawning
+/// `explorer.exe /select,<path>` with `CreateProcess` hands the switch to the
+/// already-running shell but creates the window without raising it, so from
+/// the user's side the click looks dead (and on tabbed Explorer the folder can
+/// land in a background tab). `Err` carries the failed HRESULT.
+#[cfg(windows)]
+pub fn reveal(path: &std::path::Path) -> Result<(), i32> {
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+    // Same apartment rules as `folder`: the shell needs COM, and only an
+    // apartment this call created is one it may take down again.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+        return Err(hr.0);
+    }
+    let ours = hr == S_OK || hr == S_FALSE;
+
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let pidl = unsafe { ILCreateFromPathW(windows::core::PCWSTR(wide.as_ptr())) };
+    let result = if pidl.is_null() {
+        Err(-1)
+    } else {
+        let shown = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
+        unsafe { ILFree(Some(pidl)) };
+        shown.map_err(|e| e.code().0)
+    };
+    if ours {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// Nothing to reveal off Windows.
+#[cfg(not(windows))]
+pub fn reveal(_path: &std::path::Path) -> Result<(), i32> {
+    Err(-1)
+}
+
 /// Absolute path the user picked, or None when they cancelled.
 #[cfg(windows)]
 pub fn folder() -> Option<String> {
@@ -151,5 +198,25 @@ mod tests {
         let result = super::open(&path);
         println!("open {:?} -> {result:?}", path);
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Hand-driven, like the two above: this really opens Explorer. Confirm
+    /// the window comes to the front on the file's folder with the file
+    /// selected — the report this replaced was a reveal that created the
+    /// window without raising it, which reads as a dead click. A path that no
+    /// longer exists must be answered with an error, not a success.
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn reveal_shows_the_file_in_its_folder() {
+        let dir = std::env::temp_dir().join("sucr-reveal-proof");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reveal me.txt");
+        std::fs::write(&path, "opened by the reveal verb\n").unwrap();
+        let result = super::reveal(&path);
+        println!("reveal {:?} -> {result:?}", path);
+        assert!(result.is_ok(), "{result:?}");
+        let gone = super::reveal(std::path::Path::new("Q:\\sucr-not-here.txt"));
+        assert!(gone.is_err(), "a missing path reported a reveal");
     }
 }

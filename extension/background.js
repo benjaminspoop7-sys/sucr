@@ -702,6 +702,14 @@ async function ytLadders(tabId, videoId) {
             if (!r.ok) return null;
             const j = await r.json();
             if (!j.playabilityStatus || j.playabilityStatus.status !== 'OK' || !j.streamingData) return null;
+            // A track can ship DRC / voice-boost variants of one itag. The
+            // xtags blob names them; decoding it keeps the pick to the
+            // untouched mix when both are on offer.
+            const variantOf = (xt) => {
+              let d = '';
+              try { d = atob(String(xt || '').replace(/-/g, '+').replace(/_/g, '/')); } catch { return ''; }
+              return /drc/.test(d) ? 'drc' : /vb/.test(d) ? 'vb' : '';
+            };
             const pick = (f) => ({
               itag: f.itag,
               url: f.url || '',
@@ -712,6 +720,15 @@ async function ytLadders(tabId, videoId) {
               fps: f.fps || 0,
               bitrate: f.bitrate || 0,
               contentLength: f.contentLength || '',
+              // Multi-language audio: every dubbed track repeats the same
+              // itags, so the track is part of a format's identity. Dropping
+              // it here collapsed the ladder to whichever dub came first.
+              track: f.audioTrack ? {
+                id: f.audioTrack.id || '',
+                name: f.audioTrack.displayName || '',
+                def: !!f.audioTrack.audioIsDefault,
+              } : null,
+              variant: variantOf(f.xtags),
             });
             return {
               title: (j.videoDetails && j.videoDetails.title) || '',
@@ -764,14 +781,14 @@ async function ytLadders(tabId, videoId) {
 // for that itag, or a state: 'tab-gone' (watch tab closed or navigated ->
 // retry next tick), 'retry' (the page call failed transiently), 'missing'
 // (Google no longer offers that format -> stop watching it).
-async function ytRowFromPage(tabId, videoId, itag) {
+async function ytRowFromPage(tabId, videoId, itag, trackId) {
   if (tabId == null) return { state: 'tab-gone' };
   let inj;
   try {
     inj = await api.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
-      func: async (vid, want) => {
+      func: async (vid, want, wantTrack) => {
         try {
           const cfg = window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.INNERTUBE_CONTEXT;
           if (!cfg) return { state: 'retry' };
@@ -800,14 +817,24 @@ async function ytRowFromPage(tabId, videoId, itag) {
           const j = await r.json();
           if (!j.streamingData || (j.playabilityStatus && j.playabilityStatus.status !== 'OK')) return { state: 'retry' };
           const list = [...(j.streamingData.formats || []), ...(j.streamingData.adaptiveFormats || [])];
-          const f = list.find((x) => x.itag === want && x.url);
+          // Multi-language audio repeats audio itags once per track, so a
+          // matcher on itag alone answers with the first track listed — often
+          // a dub. Video formats carry no audioTrack; the empty id selects them.
+          const tid = (f) => (f.audioTrack && f.audioTrack.id) || '';
+          const cands = list.filter((x) => x.itag === want && x.url && tid(x) === (wantTrack || ''));
+          const variantOf = (xt) => {
+            let d = '';
+            try { d = atob(String(xt || '').replace(/-/g, '+').replace(/_/g, '/')); } catch { return ''; }
+            return /drc/.test(d) ? 'drc' : /vb/.test(d) ? 'vb' : '';
+          };
+          const f = cands.find((x) => !variantOf(x.xtags)) || cands[0];
           if (!f) return { state: 'missing' };
           return { state: 'row', url: f.url, clen: Number(f.contentLength) || 0 };
         } catch {
           return { state: 'retry' };
         }
       },
-      args: [videoId, itag],
+      args: [videoId, itag, trackId || ''],
     });
   } catch {
     return { state: 'tab-gone' }; // no host permission or the tab is gone.
@@ -872,14 +899,14 @@ async function runRetry() {
       // so the engine fetches both under one row.
       let sound = null;
       if (job.pairItag) {
-        const srow = await ytRowFromPage(job.tabId, job.videoId, job.pairItag);
+        const srow = await ytRowFromPage(job.tabId, job.videoId, job.pairItag, job.pairTrackId);
         if (srow.state === 'missing') continue; // Google dropped the sound row too
         if (srow.state !== 'row' || !srow.url) { keep.push(job); continue; }
         sound = srow.url;
       }
       const out = await take({
         url: res.url,
-        filename: sound ? mergedName(job.filename) : job.filename,
+        filename: sound ? (job.outName || mergedName(job.filename)) : job.filename,
         audioUrl: sound || undefined,
         referer: job.referer,
       });
@@ -1111,9 +1138,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           itag: msg.itag,
           filename: msg.filename,
           // A watched picture is still one file: the sound it will be joined
-          // with is enrolled beside it.
+          // with is enrolled beside it — same itag class, same audio track.
           pairItag: msg.pairItag,
+          pairTrackId: msg.pairTrackId,
           pairFilename: msg.pairFilename,
+          outName: msg.outName,
           referer: msg.referer,
           tabId: sender.tab && sender.tab.id,
           addedAt: Date.now(),

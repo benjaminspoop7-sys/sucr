@@ -1817,16 +1817,18 @@ fn download_reveal(state: &AppState, id: i64) -> Result<Value, String> {
         let path = std::path::Path::new(&dir).join(filename);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let mut cmd = std::process::Command::new("explorer");
-            if path.exists() {
-                cmd.arg(format!("/select,{}", path.to_string_lossy()));
+            // The shell reveals the published file itself. Once it is gone
+            // (deleted or renamed after the fact) the best that can be shown
+            // is the folder it lived in.
+            let res = if path.exists() {
+                crate::pick::reveal(&path)
             } else {
-                cmd.arg(&dir);
-            }
-            let res = cmd.creation_flags(CREATE_NO_WINDOW).spawn();
-            return Ok(json!({ "ok": res.is_ok() }));
+                crate::pick::open(std::path::Path::new(&dir))
+            };
+            return Ok(match res {
+                Ok(()) => json!({ "ok": true }),
+                Err(code) => json!({ "ok": false, "error": format!("shell_rejected_code_{code}") }),
+            });
         }
         #[cfg(not(windows))]
         {

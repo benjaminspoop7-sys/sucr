@@ -151,6 +151,41 @@
     }
     .v-row + .v-row { border-top: 1px solid rgba(0, 0, 0, 0.06); }
     .vlist[data-dark] .v-row + .v-row { border-top-color: rgba(255, 255, 255, 0.08); }
+    .v-langs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 10px;
+      border-bottom: 1px solid rgba(0, 0, 0, 0.1);
+    }
+    .vlist[data-dark] .v-langs { border-bottom-color: rgba(255, 255, 255, 0.12); }
+    .v-lang-label {
+      margin-right: 2px;
+      color: #5F6368;
+      font-weight: 600;
+    }
+    .vlist[data-dark] .v-lang-label { color: #9AA0A6; }
+    .v-lang {
+      height: 20px;
+      padding: 0 7px;
+      border: 1px solid rgba(0, 0, 0, 0.2);
+      border-radius: 10px;
+      background: transparent;
+      color: inherit;
+      font: 400 11px/1 "Segoe UI", system-ui, sans-serif;
+      cursor: pointer;
+    }
+    .v-lang:hover { background: rgba(0, 0, 0, 0.06); }
+    .vlist[data-dark] .v-lang:hover { background: rgba(255, 255, 255, 0.1); }
+    .v-lang[data-on] {
+      border-color: #1A73E8;
+      background: #E8F0FE;
+      color: #1765CC;
+      font-weight: 600;
+    }
+    .vlist[data-dark] .v-lang[data-on] { background: rgba(26, 115, 232, 0.24); color: #8AB4F8; }
+    .v-lang:focus-visible { outline: 2px solid #1A73E8; outline-offset: 1px; }
     .v-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
     .v-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .v-meta { color: #5F6368; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -411,16 +446,30 @@
 
   // A high-res YouTube stream is DASH: the picture and the sound arrive as two
   // separate adaptive rows. Sucr's muxers join a picture with a sound into one
-  // playable file, so a video-only row is paired with the best audio row of its
-  // own container — MP4 (H.264/AV1) with an m4a sound, WebM (VP9) with a WebM
-  // sound — because a container copy cannot cross families. `cands` is already
-  // bitrate-sorted, so the first match is the best one. A row that already
-  // carries its audio is taken alone.
-  function pairAudio(c, cands) {
+  // playable file, so a video-only row is paired with a sound row of its own
+  // container — MP4 (H.264/AV1) with an m4a sound, WebM (VP9) with a WebM sound
+  // — because a container copy cannot cross families. On a video with
+  // multi-language audio the same itags repeat once per track, so the pair is
+  // chosen by TRACK first: the one the language chips selected, or the track
+  // flagged default (the one the page plays). Picking by bitrate alone is how
+  // a dub ended up in a download that should have carried the original.
+  function pairAudio(c, cands, trackId) {
     if (!c.isVideo || c.muxed) return null;
     const family = c.ext === 'mp4' ? ['mp4', 'm4a'] : c.ext === 'webm' ? ['webm'] : null;
     if (!family) return null;
-    return cands.find((x) => !x.isVideo && family.includes(x.ext)) || null;
+    const tid = (x) => (x.track && x.track.id) || '';
+    const pool = cands.filter((x) => !x.isVideo && family.includes(x.ext));
+    if (trackId) return pool.find((x) => tid(x) === trackId) || null;
+    return pool.find((x) => x.track && x.track.def) || pool.find((x) => !x.track) || pool[0] || null;
+  }
+
+  // A merged file is named after the title; when the sound is not the video's
+  // default language the track name rides along, so two takes of one video in
+  // two languages cannot land on the same name (the engine would rename the
+  // second, but the file itself should say which language it holds).
+  function withLanguage(name, lang) {
+    if (!lang) return name;
+    return name.replace(/(\.[^.]+)$/, ` - ${lang}$1`);
   }
 
   // One Take is one download: the sound's link rides along with the picture's
@@ -431,7 +480,7 @@
     return video.filename.replace(/-[^-]+-[a-z0-9]+-\d+(?=\.[^.]+$)/i, '');
   }
 
-  async function takeMerged(video, audio, anchor) {
+  async function takeMerged(video, audio, anchor, lang) {
     if (!enabled) return;
     sayAnchor = anchor;
     let out = null;
@@ -439,7 +488,7 @@
       out = await api.runtime.sendMessage({
         op: 'take',
         url: video.url,
-        filename: mergedName(video),
+        filename: withLanguage(mergedName(video), lang),
         audioUrl: audio.url,
         referer: location.href,
         ua: navigator.userAgent,
@@ -632,8 +681,30 @@
     }
   }
 
-  async function youtubeCandidates() {
-    const id = new URL(location.href).searchParams.get('v');
+  // The player id for whichever YouTube surface is open: /watch carries it in
+  // ?v=, Shorts (and live/embed) put it in the path. Everything downstream —
+  // the ladder request, watch enrolment, retry-status — keys on this, and the
+  // grabber used to go quiet on Shorts because only /watch was recognised.
+  function youtubeVideoId() {
+    if (!/(^|\.)youtube\.com$/.test(location.hostname)) return '';
+    if (location.pathname === '/watch') {
+      return new URL(location.href).searchParams.get('v') || '';
+    }
+    const m = location.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/);
+    return m ? m[1] : '';
+  }
+
+  // The audio track the chips selected for this video ('' = the default one).
+  // The pick is per video: navigating to another video resets it.
+  let pickedTrack = '';
+  let pickedFor = '';
+  // The full ladder behind the open list, so a chip click redraws without
+  // another player round-trip: { rows, tracks, sel }.
+  let lastList = null;
+
+  const trackIdOf = (f) => (f.track && f.track.id) || '';
+
+  async function youtubeCandidates(id) {
     if (!id) return null;
     const ladders = await playerLadders(id);
     if (!ladders) return null;
@@ -641,19 +712,49 @@
     if (!web) return null;
     const title = cleanName(web.title || document.title) || 'video';
     const progressive = new Set((web.formats || []).map((f) => f.itag));
+    // A video with multi-language audio repeats every audio itag once per
+    // track (dubs included), and each copy carries its own track id and URL.
+    // A format's identity is therefore itag + track + variant; keying by itag
+    // alone kept whichever track Google listed first — a dub — and the
+    // visionOS URL map then pointed that row at yet another track's file,
+    // which is how a download came back in the wrong language.
+    const keyOf = (f) => `${f.itag}|${trackIdOf(f)}|${f.variant || ''}`;
     const direct = new Map();
-    const vs = ladders.vision || {};
-    for (const f of [...(vs.formats || []), ...(vs.adaptive || [])]) if (f.url) direct.set(f.itag, f.url);
+    for (const f of [...((ladders.vision && ladders.vision.formats) || []), ...((ladders.vision && ladders.vision.adaptive) || [])]) {
+      if (f.url) direct.set(keyOf(f), f.url);
+    }
     const all = [...(web.formats || []), ...(web.adaptive || [])]
-      .map((f) => ({ ...f, url: f.url || direct.get(f.itag) }))
+      .map((f) => ({ ...f, url: f.url || direct.get(keyOf(f)) }))
       .filter((f) => f.url && f.mimeType);
-    const seenItag = new Set();
-    const uniq = all.filter((f) => (seenItag.has(f.itag) ? false : (seenItag.add(f.itag), true)));
+    const seen = new Set();
+    const uniq = all.filter((f) => (seen.has(keyOf(f)) ? false : (seen.add(keyOf(f)), true)));
     const isVideo = (f) => /^video\//.test(f.mimeType);
-    // Every format the player will hand over, one row per itag: the ladder is
-    // the gift, not a shortlist. Collapsing by quality label hid whole codecs —
-    // at a given height the player offers H.264, VP9 and AV1 at different
-    // sizes, and a muxed row must not swallow the same tier's video-only rows.
+    // A track also ships DRC / voice-boost variants of the same itag; when the
+    // untouched variant is offered for that itag the processed ones are noise.
+    const plain = new Set();
+    for (const f of uniq) if (!f.variant) plain.add(`${f.itag}|${trackIdOf(f)}`);
+    const formats = uniq.filter((f) => !f.variant || !plain.has(`${f.itag}|${trackIdOf(f)}`));
+    // The audio tracks this video carries, default first. The chips pick which
+    // track the audio rows show and which one a merged Take joins.
+    const tracks = [];
+    for (const f of formats) {
+      if (isVideo(f) || !f.track || !f.track.id) continue;
+      if (!tracks.some((t) => t.id === f.track.id)) {
+        tracks.push({ id: f.track.id, name: f.track.name || f.track.id, def: !!f.track.def });
+      }
+    }
+    tracks.sort((a, b) => (b.def ? 1 : 0) - (a.def ? 1 : 0));
+    if (pickedFor !== id) {
+      pickedFor = id;
+      pickedTrack = '';
+    }
+    const defTrack = (tracks.find((t) => t.def) || tracks[0] || { id: '' }).id;
+    const sel = pickedTrack || defTrack;
+    // Every format the player will hand over, one row per itag and track: the
+    // ladder is the gift, not a shortlist. Collapsing by quality label hid
+    // whole codecs — at a given height the player offers H.264, VP9 and AV1 at
+    // different sizes, and a muxed row must not swallow the same tier's
+    // video-only rows.
     const codecOf = (f) => {
       const c = ((f.mimeType.match(/codecs="([^"]+)"/) || [])[1] || '').split(',')[0].trim();
       if (/^avc1/.test(c)) return 'H.264';
@@ -667,8 +768,10 @@
       return c || '?';
     };
     const slug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
-    const videos = uniq.filter(isVideo).sort((a, b) => (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0));
-    const audios = uniq.filter((f) => !isVideo(f)).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const videos = formats.filter(isVideo).sort((a, b) => (b.height || 0) - (a.height || 0) || (b.fps || 0) - (a.fps || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+    // Every audio format of every track; renderList narrows the list to the
+    // track the chips have selected.
+    const audios = formats.filter((f) => !isVideo(f)).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
     const rows = [...videos, ...audios].map((f) => {
       const mime = f.mimeType.split(';')[0].trim();
       const ext = extOfMime(mime);
@@ -676,6 +779,7 @@
       const vid = isVideo(f);
       const muxed = progressive.has(f.itag);
       const codec = codecOf(f);
+      const lang = (f.track && f.track.name) || '';
       // qualityLabel already carries the frame rate ("2160p60"); only a row
       // without one needs the fps appended by hand.
       const fps = Number(f.fps) || 0;
@@ -685,16 +789,19 @@
       const kbps = f.bitrate ? Math.round(f.bitrate / 1000) + ' kbps' : (f.quality || '');
       const label = vid
         ? `Video · ${ext.toUpperCase()} · ${tier} · ${codec}${muxed ? ' · muxed' : ''}`
-        : `Audio · ${ext.toUpperCase()} · ${codec} · ${kbps}`;
-      // One distinct name per itag, or two codecs at the same height collide on
-      // disk and the second job appears to overwrite the first.
-      const stem = vid ? `${title}-${tier}-${slug(codec)}-${f.itag}` : `${title}-audio-${slug(codec)}-${f.itag}`;
+        : `Audio · ${ext.toUpperCase()} · ${codec}${lang ? ' · ' + lang : ''} · ${kbps}`;
+      // One distinct name per itag and track, or two codecs at the same height
+      // (or two languages at the same itag) collide on disk and the second job
+      // appears to overwrite the first.
+      const stem = vid
+        ? `${title}-${tier}-${slug(codec)}-${f.itag}`
+        : `${title}-audio${lang ? '-' + slug(lang) : ''}-${slug(codec)}-${f.itag}`;
       // The label already says Video/Audio and marks a muxed row, so the meta
       // carries only what the label cannot: size, itag, and (below) protection.
       // A 340px panel leaves 206px for this line; anything longer clips the one
       // warning that matters.
       const meta = clen > 0 ? `${bytes(clen)} · itag ${f.itag}` : `itag ${f.itag}`;
-      return { url: f.url, filename: `${stem}.${ext}`, label, meta, clen, muxed, ext, itag: f.itag, height: f.height || 0, isVideo: vid };
+      return { url: f.url, filename: `${stem}.${ext}`, label, meta, clen, muxed, ext, itag: f.itag, height: f.height || 0, isVideo: vid, track: f.track || null };
     });
     // Show the whole ladder, but mark the formats Google protects. Google
     // guards the adaptive tiers per video with a Proof-of-Origin token: on a
@@ -704,39 +811,18 @@
     // BotGuard attestation, so a protected row reads the free chunk, the next
     // block 403s, and the row lands at ~2% as `block-failed`. The user asked to
     // see every format up to the video's top quality, so the list is NOT pruned
-    // — instead each row is probed (offset 0 and, past the free window, near
-    // the end) and a row that returns a definite non-206 is labelled protected,
-    // so its cost is visible before Take rather than a silent failure. A 0
-    // (googlevideo unreachable from the worker) is inconclusive and is not
-    // treated as protection.
-    const wall = 12582912; // ~12 MiB: past it, a protected adaptive URL 403s.
-    const probes = [];
-    for (const row of rows) {
-      row.probeIdx = probes.length;
-      probes.push({ url: row.url, offset: 0 });
-      if (row.clen > wall) probes.push({ url: row.url, offset: row.clen - 65536 });
-    }
-    let codes = null;
-    try {
-      const out = await api.runtime.sendMessage({ op: 'probe', probes, ua: navigator.userAgent });
-      if (out && out.ok && Array.isArray(out.codes)) codes = out.codes;
-    } catch {}
-    for (const row of rows) row.protected = false;
-    if (codes) {
-      for (const row of rows) {
-        const n = row.clen > wall ? 2 : 1;
-        let prot = false;
-        for (let i = 0; i < n; i++) {
-          const code = codes[row.probeIdx + i];
-          if (code && code !== 206) prot = true;
-        }
-        row.protected = prot;
-        if (prot) row.meta = 'protected · ' + row.meta;
-      }
-    }
-    // `muxed`, `ext` and `isVideo` stay on the row so a video-only MP4 Take can
-    // pair with the best MP4 audio and hand both to the muxer.
-    return rows.map(({ clen, probeIdx, ...c }) => c);
+    // — instead each row is probed when the list opens (offset 0 and, past the
+    // free window, near the end) and a row that returns a definite non-206 is
+    // labelled protected, so its cost is visible before Take rather than a
+    // silent failure. Probing happens in probeRows so switching audio language
+    // probes only the rows that became visible.
+    // `muxed`, `ext`, `isVideo` and `track` stay on the row so a video-only
+    // Take can pair with the right track's sound and hand both to the muxer.
+    return {
+      rows: rows.map(({ clen, ...c }) => c),
+      tracks: tracks.length > 1 ? tracks : [],
+      sel,
+    };
   }
 
   let vRect = null;
@@ -798,10 +884,83 @@
     vbtn.style.top = Math.max(8, r.top + 8) + 'px';
   }
 
-  function openVideoList(cands) {
+  // Google's free window: past ~12 MiB, a protected adaptive URL 403s.
+  const wall = 12582912;
+  // Probe each row once (offset 0 and, past the free window, near the end) so
+  // a row that answers a definite non-206 is labelled protected before Take.
+  // A 0 (googlevideo unreachable from the worker) is inconclusive and is not
+  // treated as protection. Probes are per row set: rows for a language that
+  // was not selected at open are probed the first time that language shows.
+  async function probeRows(todo) {
+    const fresh = todo.filter((r) => !r.probed);
+    if (!fresh.length) return;
+    const probes = [];
+    for (const row of fresh) {
+      row.probeStart = probes.length;
+      probes.push({ url: row.url, offset: 0 });
+      if (row.clen > wall) probes.push({ url: row.url, offset: row.clen - 65536 });
+    }
+    let codes = null;
+    try {
+      const out = await api.runtime.sendMessage({ op: 'probe', probes, ua: navigator.userAgent });
+      if (out && out.ok && Array.isArray(out.codes)) codes = out.codes;
+    } catch {}
+    for (const row of fresh) {
+      row.protected = false;
+      row.probed = true;
+      if (!codes) continue;
+      const n = row.clen > wall ? 2 : 1;
+      let prot = false;
+      for (let i = 0; i < n; i++) {
+        const code = codes[row.probeStart + i];
+        if (code && code !== 206) prot = true;
+      }
+      row.protected = prot;
+      if (prot) row.meta = 'protected · ' + row.meta;
+    }
+  }
+
+  // Audio rows shown are only the selected track's: a video can carry 20+
+  // tracks, and 100 audio rows would bury the picture. The chips switch which
+  // track's sound is listed and which one a merged Take is joined with.
+  function visibleRows(list) {
+    const { rows, tracks, sel } = list;
+    if (tracks.length <= 1) return rows;
+    return rows.filter((c) => c.isVideo || ((c.track && c.track.id) || '') === sel);
+  }
+
+  function renderList(list) {
+    const { rows, tracks, sel } = list;
     vRows.textContent = '';
-    const videoId = location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : '';
-    for (const c of cands) {
+    const videoId = youtubeVideoId();
+    if (tracks.length > 1) {
+      const bar = document.createElement('div');
+      bar.className = 'v-langs';
+      const lbl = document.createElement('span');
+      lbl.className = 'v-lang-label';
+      lbl.textContent = 'Audio';
+      bar.append(lbl);
+      for (const t of tracks) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'v-lang';
+        chip.textContent = t.name;
+        if (t.id === sel) chip.setAttribute('data-on', '');
+        chip.addEventListener('click', async () => {
+          // The default track is stored as "no pick" so a page that changes
+          // its default is followed instead of being pinned to an old id.
+          pickedTrack = t.def ? '' : t.id;
+          const next = { ...list, sel: t.id };
+          lastList = next;
+          renderList(next);
+          await probeRows(visibleRows(next));
+          renderList(next);
+        });
+        bar.append(chip);
+      }
+      vRows.appendChild(bar);
+    }
+    for (const c of visibleRows(list)) {
       const row = document.createElement('div');
       row.className = 'v-row';
       const text = document.createElement('div');
@@ -820,8 +979,11 @@
       btn.addEventListener('click', () => {
         btn.disabled = true;
         hideVideoList();
-        const audio = pairAudio(c, cands);
-        if (audio) takeMerged(c, audio, vEl);
+        // Pair against the full row set, not the visible subset: the selected
+        // track's sound row is what the picture is joined with.
+        const audio = pairAudio(c, rows, sel);
+        const lang = audio && audio.track && !audio.track.def ? audio.track.name.replace(/[^A-Za-z0-9]+/g, '') : '';
+        if (audio) takeMerged(c, audio, vEl, lang);
         else take(c.url, vEl, c.filename);
       });
       row.append(text, btn);
@@ -840,9 +1002,10 @@
         } else {
           wbtn.textContent = 'Watch';
           wbtn.addEventListener('click', async () => {
-            // A watched picture is enrolled with its sound, so the wait ends in
-            // one playable file rather than a silent one.
-            const sound = pairAudio(c, cands);
+            // A watched picture is enrolled with its sound — the selected
+            // language's row — so the wait ends in one playable file.
+            const sound = pairAudio(c, rows, sel);
+            const lang = sound && sound.track && !sound.track.def ? sound.track.name.replace(/[^A-Za-z0-9]+/g, '') : '';
             let out = null;
             try {
               out = await api.runtime.sendMessage({
@@ -850,7 +1013,9 @@
                 videoId,
                 itag: c.itag,
                 filename: c.filename,
+                outName: sound ? withLanguage(mergedName(c), lang) : undefined,
                 pairItag: sound ? sound.itag : undefined,
+                pairTrackId: sound && sound.track ? sound.track.id : undefined,
                 pairFilename: sound ? sound.filename : undefined,
                 referer: location.href,
               });
@@ -876,6 +1041,12 @@
     vlist.style.left = Math.min(Math.max(8, r.right - w - 8), Math.max(8, vw - w - 8)) + 'px';
     const below = r.top + 42;
     vlist.style.top = (below + h > vh - 8 ? Math.max(8, r.top - h - 8) : below) + 'px';
+  }
+
+  async function openVideoList(list) {
+    lastList = list;
+    await probeRows(visibleRows(list));
+    renderList(list);
   }
 
   document.addEventListener('playing', (e) => {
@@ -907,18 +1078,19 @@
     e.stopPropagation();
     const el = vEl;
     if (!el) return;
-    let cands = [];
-    if (/(^|\.)youtube\.com$/.test(location.hostname) && location.pathname === '/watch') {
-      try { cands = (await youtubeCandidates()) || []; } catch { cands = []; }
+    let list = null;
+    const ytId = youtubeVideoId();
+    if (ytId) {
+      try { list = await youtubeCandidates(ytId); } catch { list = null; }
     }
-    if (!cands.length) cands = videoCandidates(el);
-    if (!cands.length) {
+    if (!list || !list.rows.length) list = { rows: videoCandidates(el), tracks: [], sel: '' };
+    if (!list.rows.length) {
       say('Sucr found no video stream here', el, true);
       return;
     }
     // Reflect any watch already running for this video so a protected row the
     // worker is re-probing reads as Watching, not as a fresh Watch button.
-    const vid = location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : '';
+    const vid = youtubeVideoId();
     if (vid) {
       watching.clear();
       try {
@@ -928,7 +1100,7 @@
     }
     // Always open the format list, even for a single stream: a silent one-click
     // grab hid the other qualities and read as "only 1 format, no dropdown."
-    openVideoList(cands);
+    openVideoList(list);
   });
   vX.addEventListener('click', hideVideoList);
   // A click anywhere outside our shadow closes the stream list. Shadow
