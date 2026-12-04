@@ -3063,7 +3063,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "sucr"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "httparse",
  "md-5",
@@ -3708,8 +3708,6 @@ dependencies = [
 [[package]]
 name = "tray-icon"
 version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2b9c52859a94554803ccd4a24b98f74148ebc73b90676d783f3490b1bff9d72"
 dependencies = [
  "crossbeam-channel",
  "dirs",

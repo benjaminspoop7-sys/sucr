@@ -182,6 +182,25 @@ fn ask_show(door: &crate::capture::DoorInfo) {
     let _ = stream.read(&mut buf);
 }
 
+/// Asks an already-running Sucr instance for `data_dir` to surface its main
+/// window, waiting briefly for the capture door if the first process is still
+/// starting up.
+pub fn focus_running_instance(data_dir: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(door) = read_door(data_dir) {
+            if ping(door.port) {
+                ask_show(&door);
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Launches the window exactly as the user would, detached from the browser's
 /// pipes so the browser cannot close the app by closing the host.
 fn start_app(data_dir: &Path, background: bool) {

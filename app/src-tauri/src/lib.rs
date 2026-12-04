@@ -323,24 +323,38 @@ fn close_hides_to_tray(app: &tauri::AppHandle) -> bool {
 
 #[cfg(desktop)]
 pub fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    });
 }
 
-/// Notification-area icon: left click restores the window, the menu is the only
-/// way to quit a hidden Sucr.
+#[cfg(desktop)]
+fn hide_main_window(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.hide();
+        }
+    });
+}
+
+/// Notification-area icon: left click restores the window, right click opens the
+/// menu, and the menu carries open, close and quit for a windowless Sucr.
 #[cfg(desktop)]
 fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let open = MenuItem::with_id(app, "tray-open", "Open Sucr", true, None::<&str>)?;
+    let close = MenuItem::with_id(app, "tray-close", "Close window", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "tray-quit", "Quit Sucr", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &close, &separator, &quit])?;
 
     let _tray = TrayIconBuilder::with_id("sucr-tray")
         .icon(tauri::include_image!("icons/tray-32.png"))
@@ -350,20 +364,24 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-quit" => app.exit(0),
             "tray-open" => show_main_window(app),
+            "tray-close" => hide_main_window(app),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
             }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => show_main_window(tray.app_handle()),
+            _ => {}
         })
         .build(app)?;
     TRAY_READY.store(true, Ordering::Relaxed);
+    debug_log::write("INFO", "tray icon built (sucr-tray)");
     Ok(())
 }
 
@@ -471,8 +489,82 @@ fn watch_network_changes(app: &mut tauri::App) {
 #[cfg(not(desktop))]
 fn watch_network_changes(_app: &mut tauri::App) {}
 
+#[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+enum InstanceLock {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+    Unavailable,
+}
+
+#[cfg(windows)]
+fn single_instance_mutex_name(data_dir: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = data_dir.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("Local\\sucr-instance-{hex}")
+}
+
+#[cfg(windows)]
+fn acquire_single_instance(data_dir: &str) -> InstanceLock {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = single_instance_mutex_name(data_dir)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(handle) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
+        return InstanceLock::Unavailable;
+    };
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_exists {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return InstanceLock::AlreadyRunning;
+    }
+    InstanceLock::Acquired(SingleInstanceGuard(handle))
+}
+
 pub fn run() {
     let paths = paths::resolve();
+    let smoke = std::env::args().any(|a| a == "--smoke");
+    // A capture-driven start: tray and door, no window. The window is created
+    // hidden by the config and shown here for every other launch.
+    let background = std::env::args().any(|a| a == "--background");
+    #[cfg(windows)]
+    let _instance_guard = if smoke {
+        None
+    } else {
+        match acquire_single_instance(&paths.data_dir) {
+            InstanceLock::Acquired(guard) => Some(guard),
+            InstanceLock::AlreadyRunning => {
+                if !background {
+                    native_host::focus_running_instance(std::path::Path::new(&paths.data_dir));
+                }
+                return;
+            }
+            InstanceLock::Unavailable => None,
+        }
+    };
     let conn = db::open(std::path::Path::new(&paths.db_path)).unwrap_or_else(|e| {
         eprintln!("sucr.db: {e}");
         std::process::exit(1);
@@ -497,12 +589,6 @@ pub fn run() {
             if debug_on { "on" } else { "off" }
         ),
     );
-    let smoke = std::env::args().any(|a| a == "--smoke");
-    // A capture-driven start: tray and door, no window. The window is created
-    // hidden by the config and shown here for every other launch.
-    let background = std::env::args().any(|a| a == "--background");
-    // A harness run owns its own data directory and must not touch the machine's
-    // registry: registration is for the install the user actually runs.
     let harness_profile = std::env::args().any(|a| a.starts_with("--data-dir="))
         || std::env::var("SUCR_DATA_DIR").map(|v| !v.is_empty()).unwrap_or(false);
     if let Ok(Some(secs)) = db::setting(&conn, "network.timeout_seconds") {
@@ -690,5 +776,38 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_lock_allows_one_owner_per_data_dir() {
+        let dir_a = format!(r"C:\Temp\sucr-lock-test-{}-a", std::process::id());
+        let dir_b = format!(r"C:\Temp\sucr-lock-test-{}-b", std::process::id());
+        assert_ne!(
+            single_instance_mutex_name(&dir_a),
+            single_instance_mutex_name(&dir_b)
+        );
+        assert_eq!(
+            single_instance_mutex_name(&format!(r"{dir_a}\")),
+            single_instance_mutex_name(&dir_a.to_ascii_uppercase())
+        );
+
+        let guard_a = match acquire_single_instance(&dir_a) {
+            InstanceLock::Acquired(g) => g,
+            _ => panic!("expected first lock acquisition to succeed"),
+        };
+        assert!(matches!(
+            acquire_single_instance(&dir_a),
+            InstanceLock::AlreadyRunning
+        ));
+        assert!(matches!(
+            acquire_single_instance(&dir_b),
+            InstanceLock::Acquired(_)
+        ));
+        drop(guard_a);
+        assert!(matches!(
+            acquire_single_instance(&dir_a),
+            InstanceLock::Acquired(_)
+        ));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "sucr"
-version = "0.1.6"
+version = "0.1.7"
 description = "Sucr — the download manager that shows you the work"
 license = "MIT"
 edition = "2021"
@@ -12,6 +12,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+# Tray clicks must survive the Windows 11 overflow flyout, where
+# Shell_NotifyIconGetRect fails and upstream drops the event and menu.
+[patch.crates-io]
+tray-icon = { path = "vendor/tray-icon" }
 
 [profile.release]
 opt-level = "z"
@@ -48,7 +53,9 @@ windows = { version = "0.62", features = [
     # The capture host's per-browser HKCU registration.
     "Win32_System_Registry",
     # SetThreadExecutionState: keeping the machine awake for a live transfer.
+    "Win32_Security",
     "Win32_System_Power",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     # Item ID lists: SHOpenFolderAndSelectItems (pick::reveal).
     "Win32_UI_Shell_Common",

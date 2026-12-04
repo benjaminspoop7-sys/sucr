@@ -64,8 +64,7 @@ svg { display: block; }
   display: flex; align-items: center;
   flex: 1;
   min-width: 120px;
-  max-width: 360px;
-  margin-left: var(--s-2);
+  max-width: 280px;
 }
 
 .tb-search-icon {
