@@ -316,6 +316,28 @@ export interface UpdateReport {
   error?: string;
 }
 
+/** One `update:progress` event while the installer downloads. `total`,
+ *  `percent` and `eta` are null when the server sent no length. */
+export interface UpdateProgress {
+  received: number;
+  total: number | null;
+  percent: number | null;
+  speed: number;
+  eta: number | null;
+}
+
+/** `update:done` — the installer is complete in the updates folder. */
+export interface UpdateReady {
+  path: string;
+  bytes: number;
+}
+
+/** `update:error` — `cancelled` is the user's own Cancel, not a failure. */
+export interface UpdateFailure {
+  error: string;
+  cancelled?: boolean;
+}
+
 /** The answer to `debug:report` action `state`. `enabled` is the live sink, not
  *  the stored key, so a switch that could not open its file still reads off. */
 export interface DebugReport {

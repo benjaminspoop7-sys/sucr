@@ -168,12 +168,20 @@ export interface IpcContract {
       | { ok: boolean; addon?: AddonReport; error?: string; url?: string; browser?: string; path?: string };
   };
   /** Reads the release feed saved in `update.feed_url` and compares its version
-   *  with the running build. `open` hands the installer link to Windows instead
-   *  of downloading it here, so the browser owns the file and its warnings. */
-  'update:check': {
-    args: [action?: 'check' | 'open', url?: string];
-    result: UpdateReport;
+   *  with the running build. The page calls the async `sucr_update_check` door
+   *  instead of this sync channel, so a slow feed cannot hold the window. */
+  'update:check': { args: []; result: UpdateReport };
+  /** Downloads the newer build's installer into the app's own updates folder.
+   *  The transfer runs on a worker thread and reports `update:progress`,
+   *  `update:done` and `update:error` as events; this answer is only the start. */
+  'update:download': {
+    args: [url: string];
+    result: { ok: boolean; path?: string; error?: string };
   };
+  'update:cancel': { args: []; result: { ok: true } };
+  /** Runs a downloaded installer — only one inside the updates folder — and
+   *  closes Sucr so the setup can replace it. */
+  'update:install': { args: [path: string]; result: { ok: boolean; error?: string } };
   /** The debug log beside the database. `state` reads the live switch, the file
    *  size and its last few lines; `clear` empties it; `open` reveals the folder
    *  in Explorer. The log is written by the app, never sent anywhere. */
@@ -239,6 +247,9 @@ export const CHANNELS = [
   'session:forget',
   'addon:setup',
   'update:check',
+  'update:download',
+  'update:cancel',
+  'update:install',
   'debug:report',
 ] as const satisfies readonly Channel[];
 

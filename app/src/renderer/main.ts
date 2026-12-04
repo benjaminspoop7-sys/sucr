@@ -14,6 +14,9 @@ import type {
   Network,
   NetworkList,
   OriginAuth,
+  UpdateFailure,
+  UpdateProgress,
+  UpdateReady,
   UpdateReport,
 } from '../shared/models';
 import { invoke, sucr } from './sucr';
@@ -3090,35 +3093,113 @@ async function setupAddon(action: 'install' | 'open' | 'folder', target?: string
   }
 }
 
-/** The update card. The feed is a setting and the link is the browser's: this
- *  app reads a version number and asks Windows to open one address, nothing
- *  more. `updateUrl` is remembered from the last check so the button can hand
- *  over exactly the link that was reported available. */
-let updateUrl = '';
+/* --- the update card and its notice --------------------------------------
+ * One state machine for both surfaces. The feed is read through an async door
+ * (the check is a network call), the installer downloads on a Rust worker and
+ * reports progress as events, and Install runs the saved file and closes Sucr
+ * so the setup can replace it. The bar under the title is the same state with
+ * a Dismiss of its own. */
+type UpdatePhase = 'idle' | 'available' | 'downloading' | 'ready';
 
-function renderUpdateReport(report: UpdateReport): void {
+let updatePhase: UpdatePhase = 'idle';
+let updateReport: UpdateReport | null = null;
+let updateInstallPath = '';
+let updateDismissed = false;
+
+function shortBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+function shortClock(secs: number): string {
+  const s = Math.max(0, Math.round(secs));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/** "Downloading 42% · 812 KB of 1.9 MB · 1.2 MB/s · 0:03 left" — every part
+ *  the server's length made knowable, and nothing invented when it did not. */
+function progressLine(p: UpdateProgress): string {
+  const parts: string[] = [];
+  if (p.percent !== null) parts.push(`${Math.floor(p.percent)}%`);
+  parts.push(p.total ? `${shortBytes(p.received)} of ${shortBytes(p.total)}` : shortBytes(p.received));
+  if (p.speed > 0) parts.push(`${shortBytes(p.speed)}/s`);
+  if (p.eta !== null) parts.push(`${shortClock(p.eta)} left`);
+  return `Downloading ${parts.join(' · ')}`;
+}
+
+function renderUpdateUi(progress: UpdateProgress | null = null): void {
   const note = $<HTMLElement>('#set-update-note');
-  const button = $<HTMLButtonElement>('#set-update-download');
-  if (report.error) {
-    updateUrl = '';
-    button.hidden = true;
-    note.dataset['tone'] = 'error';
-    note.textContent = report.error;
-    return;
-  }
+  const check = $<HTMLButtonElement>('#set-update-check');
+  const download = $<HTMLButtonElement>('#set-update-download');
+  const install = $<HTMLButtonElement>('#set-update-install');
+  const cancel = $<HTMLButtonElement>('#set-update-cancel');
+  const bar = $<HTMLElement>('#set-update-bar');
+  const fill = $<HTMLElement>('#set-update-fill');
+  const banner = $<HTMLElement>('#update-banner');
+  const bannerText = $<HTMLElement>('#update-banner-text');
+  const bannerBar = $<HTMLElement>('#update-banner-bar');
+  const bannerFill = $<HTMLElement>('#update-banner-fill');
+  const bannerAction = $<HTMLButtonElement>('#update-banner-action');
+
+  const version = updateReport?.latest?.replace(/^[vV]/, '') || 'the new version';
+
+  check.disabled = updatePhase === 'downloading';
+  download.hidden = updatePhase !== 'available';
+  install.hidden = updatePhase !== 'ready';
+  cancel.hidden = updatePhase !== 'downloading';
+  bar.hidden = updatePhase !== 'downloading';
   note.dataset['tone'] = '';
-  if (report.available && report.url) {
-    updateUrl = report.url;
-    button.hidden = false;
-    button.disabled = false;
-    note.textContent = `Version ${report.latest} is published; this build is ${report.current} ${BUILD_STAGE}. The button opens the installer link in your browser.`;
-    return;
+
+  // A server that sent no length still gets a moving bar, never a fake number.
+  const share = progress?.percent ?? null;
+  const unsure = updatePhase === 'downloading' && share === null;
+  bar.classList.toggle('is-indeterminate', unsure);
+  bannerBar.classList.toggle('is-indeterminate', unsure);
+  fill.style.width = share === null ? '40%' : `${share.toFixed(1)}%`;
+  bannerFill.style.width = fill.style.width;
+
+  if (updatePhase === 'downloading') {
+    note.textContent = progress ? progressLine(progress) : `Starting the download of Sucr ${version}…`;
+  } else if (updatePhase === 'ready') {
+    note.textContent = `Sucr ${version} is downloaded. Install closes Sucr and runs the setup; the new version is there next time you open it.`;
+  } else if (updatePhase === 'available') {
+    note.textContent = `Version ${version} is published; this build is ${updateReport?.current ?? ''} ${BUILD_STAGE}. Download runs here, inside Sucr.`;
+  } else {
+    note.textContent = updateReport
+      ? `This build is ${updateReport.current} ${BUILD_STAGE}; the release file says ${updateReport.latest}, so there is nothing newer.`
+      : `This build is ${appInfo?.version ?? ''} ${BUILD_STAGE}. Check for updates whenever you like.`;
   }
-  updateUrl = '';
-  button.hidden = true;
-  note.textContent = report.latest
-    ? `This build is ${report.current} ${BUILD_STAGE}; the release file says ${report.latest}, so there is nothing newer.`
-    : `This build is ${report.current} ${BUILD_STAGE}; the release file carries no version Sucr can compare.`;
+
+  const notice = !updateDismissed && updatePhase !== 'idle';
+  banner.hidden = !notice;
+  if (!notice) return;
+  bannerBar.hidden = updatePhase !== 'downloading';
+  bannerAction.disabled = false;
+  bannerAction.className = `update-banner-action ${updatePhase === 'downloading' ? 'ghost' : 'primary'}`;
+  bannerAction.textContent =
+    updatePhase === 'available' ? 'Download' : updatePhase === 'downloading' ? 'Cancel' : 'Install';
+  bannerText.textContent =
+    updatePhase === 'downloading'
+      ? progress
+        ? progressLine(progress)
+        : `Downloading Sucr ${version}…`
+      : updatePhase === 'ready'
+        ? `Sucr ${version} is ready to install.`
+        : `Sucr ${version} is available.`;
+}
+
+function setUpdateError(message: string): void {
+  const note = $<HTMLElement>('#set-update-note');
+  note.dataset['tone'] = 'error';
+  note.textContent = message;
 }
 
 async function saveUpdateFeed(): Promise<void> {
@@ -3146,33 +3227,101 @@ function toggleUpdateFeed(): void {
 }
 
 async function checkForUpdate(): Promise<void> {
-  const button = $<HTMLButtonElement>('#set-update-check');
+  const check = $<HTMLButtonElement>('#set-update-check');
   const note = $<HTMLElement>('#set-update-note');
   note.dataset['tone'] = '';
   note.textContent = 'Reading the release feed…';
-  button.disabled = true;
+  check.disabled = true;
   try {
-    renderUpdateReport(await sucr.update.check('check'));
+    const report = await sucr.update.check();
+    updateReport = report;
+    if (report.ok && report.available && report.url) {
+      updatePhase = 'available';
+      updateDismissed = false;
+      renderUpdateUi();
+    } else {
+      updatePhase = 'idle';
+      renderUpdateUi();
+      if (report.error) setUpdateError(report.error);
+    }
   } catch (err) {
-    note.dataset['tone'] = 'error';
-    note.textContent = err instanceof Error ? err.message : String(err);
+    updatePhase = 'idle';
+    renderUpdateUi();
+    setUpdateError(err instanceof Error ? err.message : String(err));
   } finally {
-    button.disabled = false;
+    check.disabled = false;
   }
 }
 
-async function openUpdate(): Promise<void> {
-  const note = $<HTMLElement>('#set-update-note');
-  if (!updateUrl) {
-    note.dataset['tone'] = 'error';
-    note.textContent = 'Check for updates first: there is no link to open yet.';
+/** The start-of-run check: quiet on purpose. A feed that cannot be read is the
+ *  manual button's business; the notice only speaks when it has news. */
+async function silentUpdateCheck(): Promise<void> {
+  try {
+    const report = await sucr.update.check();
+    if (!report.ok || !report.available || !report.url) return;
+    if (updatePhase === 'downloading' || updatePhase === 'ready') return;
+    updateReport = report;
+    updatePhase = 'available';
+    renderUpdateUi();
+  } catch {
+    /* nothing to say on a background miss */
+  }
+}
+
+async function startUpdateDownload(): Promise<void> {
+  const url = updateReport?.url;
+  if (!url) {
+    setUpdateError('Check for updates first: there is no link to download yet.');
     return;
   }
-  const answer = await sucr.update.check('open', updateUrl);
-  note.dataset['tone'] = answer.ok ? '' : 'error';
-  note.textContent = answer.ok
-    ? 'The installer link is open in your browser. Sucr leaves the download and the install to it.'
-    : answer.error ?? 'Windows did not open that link.';
+  updatePhase = 'downloading';
+  updateDismissed = false;
+  renderUpdateUi();
+  try {
+    const answer = await sucr.update.download(url);
+    if (!answer.ok) {
+      updatePhase = 'available';
+      renderUpdateUi();
+      setUpdateError(answer.error ?? 'The download did not start.');
+    }
+  } catch (err) {
+    updatePhase = 'available';
+    renderUpdateUi();
+    setUpdateError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function cancelUpdateDownload(): Promise<void> {
+  try {
+    await sucr.update.cancel();
+  } catch {
+    /* the worker's own event answers either way */
+  }
+}
+
+async function installUpdate(): Promise<void> {
+  if (!updateInstallPath) {
+    setUpdateError('No downloaded installer is waiting.');
+    return;
+  }
+  try {
+    const answer = await sucr.update.install(updateInstallPath);
+    if (!answer.ok) {
+      setUpdateError(answer.error ?? 'Windows did not start the installer.');
+      return;
+    }
+    $<HTMLElement>('#set-update-note').textContent =
+      'The installer is starting; Sucr closes so it can replace this build.';
+    showToast('Installing the update…');
+  } catch (err) {
+    setUpdateError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function bannerUpdateAction(): void {
+  if (updatePhase === 'available') void startUpdateDownload();
+  else if (updatePhase === 'downloading') void cancelUpdateDownload();
+  else if (updatePhase === 'ready') void installUpdate();
 }
 
 async function openLogFolder(): Promise<void> {
@@ -3316,7 +3465,11 @@ settingsBodyEl.addEventListener('click', (event) => {
   } else if (el.closest('#set-update-check')) {
     void checkForUpdate();
   } else if (el.closest('#set-update-download')) {
-    void openUpdate();
+    void startUpdateDownload();
+  } else if (el.closest('#set-update-install')) {
+    void installUpdate();
+  } else if (el.closest('#set-update-cancel')) {
+    void cancelUpdateDownload();
   } else if (el.closest('#set-debug-open')) {
     void openLogFolder();
   } else if (el.closest('#set-debug-clear')) {
@@ -6135,6 +6288,25 @@ async function boot(): Promise<void> {
     // The main thread polls the adapter list, so a cable plugged in while this
     // view was open re-reads the rows instead of waiting for a manual refresh.
     await listen('network:changed', () => void refreshNetworks());
+    // The updater's transfer lives on a Rust worker; these are its reports.
+    await listen<UpdateProgress>('update:progress', (event) => {
+      if (updatePhase === 'downloading') renderUpdateUi(event.payload);
+    });
+    await listen<UpdateReady>('update:done', (event) => {
+      updateInstallPath = event.payload.path;
+      updatePhase = 'ready';
+      renderUpdateUi();
+    });
+    await listen<UpdateFailure>('update:error', (event) => {
+      updatePhase = updateReport?.url ? 'available' : 'idle';
+      renderUpdateUi();
+      if (!event.payload.cancelled) setUpdateError(event.payload.error);
+    });
+    $<HTMLButtonElement>('#update-banner-action').addEventListener('click', bannerUpdateAction);
+    $<HTMLButtonElement>('#update-banner-close').addEventListener('click', () => {
+      updateDismissed = true;
+      $<HTMLElement>('#update-banner').hidden = true;
+    });
     // The curve needs a clock of its own: refresh only fires when the engine has
     // something to say, and an idle minute still has to be drawn as idle.
     window.setInterval(tpTick, TP_STEP_MS);
@@ -6301,6 +6473,10 @@ async function boot(): Promise<void> {
       await runSmoke(info, channelsMatch, firstRun);
     } else if (firstRun) {
       openSetupWizard();
+    } else {
+      // One quiet check after the window has painted: a published build draws
+      // the notice by itself, and a miss leaves the card's button as the way in.
+      window.setTimeout(() => void silentUpdateCheck(), 2500);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

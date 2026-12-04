@@ -259,6 +259,26 @@ async fn sucr_probe(
     .map_err(|e| e.to_string())?
 }
 
+/// The update check talks to a release host, so it gets an async door for the
+/// same reason the link probe has one: `sucr_invoke` is sync on the main
+/// thread, and a slow feed would hold the window for the connect timeout. The
+/// saved feed is read here (a fast lock) and carried into the blocking call.
+#[tauri::command]
+async fn sucr_update_check(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let feed = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| "the library is busy".to_string())?;
+        db::setting(&db, "update.feed_url").map_err(|e| e.to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || updates::check(feed.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Only active under --smoke: writes the renderer's report and exits so the
 /// M0/M1 gate can run headless in CI.
 #[tauri::command]
@@ -530,7 +550,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![sucr_invoke, sucr_probe, smoke_report])
+        .invoke_handler(tauri::generate_handler![
+            sucr_invoke,
+            sucr_probe,
+            sucr_update_check,
+            smoke_report
+        ])
         .setup(move |app| {
             #[cfg(desktop)]
             if !background {

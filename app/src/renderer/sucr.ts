@@ -20,6 +20,12 @@ for (const channel of CHANNELS) {
 const downloadSurface = (surface['download'] ??= {});
 downloadSurface['probe'] = (url: unknown) => invoke('sucr_probe', { url: String(url) });
 
+/* The update check reads a release host, so it travels through its own async
+   door for the same reason: the sync channel would freeze the window for the
+   feed's connect timeout, on every start and every press. */
+const updateSurface = (surface['update'] ??= {});
+updateSurface['check'] = () => invoke('sucr_update_check');
+
 export const sucr = surface as unknown as SucrApi;
 
 window.sucr = sucr;

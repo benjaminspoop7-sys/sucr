@@ -74,7 +74,7 @@ This is one box, one target, on one day. The gain scales with the spare capacity
 
 Requirements: Windows 10 or 11, x64. The app uses the WebView2 runtime, which Windows 11 and current Windows 10 builds already include.
 
-Progress is checked against the release feed compiled into the build. Settings → System → **Check for updates** compares your version with the newest published release and opens the installer link in your browser; it never installs anything by itself.
+Progress is checked against the release feed compiled into the build. When a newer release is published, a notice appears at the top of the main window; its button downloads the installer inside Sucr with a live progress bar, percentage, speed and time left. Settings → System → **Check for updates** offers the same flow, and installing stays an explicit click — nothing downloads or installs by itself.
 
 ## Browser add-on
 

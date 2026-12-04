@@ -7,7 +7,7 @@ use tauri::AppHandle;
 /// The schema's channel list. shared/ipc.ts is the TypeScript half; the two are
 /// compared at boot (app:get-info returns this list) so drift is caught by the
 /// smoke test rather than by a missing command at runtime.
-pub const CHANNELS: [&str; 38] = [
+pub const CHANNELS: [&str; 41] = [
     "app:get-info",
     "app:get-folder-presets",
     "app:folder-state",
@@ -45,6 +45,9 @@ pub const CHANNELS: [&str; 38] = [
     "session:forget",
     "addon:setup",
     "update:check",
+    "update:download",
+    "update:cancel",
+    "update:install",
     "debug:report",
 ];
 
@@ -361,23 +364,39 @@ pub fn dispatch(
             ))
         }
         // The update check reads the feed saved in Settings and answers with the
-        // version it found; `open` hands a link the answer carried to Windows.
-        // The link is passed back in, so nothing outside a released feed is ever
-        // opened, and the fetch itself never leaves this process.
-        "update:check" => match args.first().and_then(Value::as_str) {
-            Some("open") => Ok(crate::updates::open(
-                args.get(1).and_then(Value::as_str).unwrap_or(""),
-            )),
-            _ => {
-                // The lock is released before the request: a slow feed must
-                // never hold the database every other channel needs.
-                let feed = {
-                    let db = lock(state)?;
-                    crate::db::setting(&db, "update.feed_url")?
-                };
-                Ok(crate::updates::check(feed.as_deref()))
-            }
-        },
+        // version it found. The page calls the async `sucr_update_check` instead
+        // (this door is sync and on the main thread), so this arm is the schema
+        // half kept reachable for tests and tools.
+        "update:check" => {
+            // The lock is released before the request: a slow feed must
+            // never hold the database every other channel needs.
+            let feed = {
+                let db = lock(state)?;
+                crate::db::setting(&db, "update.feed_url")?
+            };
+            Ok(crate::updates::check(feed.as_deref()))
+        }
+        // The installer download runs on its own thread and reports through
+        // `update:progress`/`update:done`/`update:error`, so this door only
+        // hands back the destination name.
+        "update:download" => {
+            let url = args
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "update:download expects [url]".to_string())?;
+            Ok(crate::updates::download(url, &state.paths.data_dir, app.clone()))
+        }
+        "update:cancel" => Ok(crate::updates::cancel()),
+        // A downloaded installer runs through its own shell verb after the path
+        // is proven to sit in the updates folder; the app then exits so the setup
+        // can replace this exe.
+        "update:install" => {
+            let path = args
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "update:install expects [path]".to_string())?;
+            Ok(crate::updates::install(path, &state.paths.data_dir, app))
+        }
         "debug:report" => debug_report(state, args.first().and_then(Value::as_str)),
         other => Err(format!("unknown channel: {other}")),
     }
@@ -2576,7 +2595,7 @@ mod tests {
             let (domain, verb) = channel.split_once(':').expect("domain:verb");
             assert!(!domain.is_empty() && !verb.is_empty(), "malformed {channel}");
         }
-        assert_eq!(CHANNELS.len(), 38);
+        assert_eq!(CHANNELS.len(), 41);
     }
 
     /// The write path for `network:set-limits`: the row is the only thing this

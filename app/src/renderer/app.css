@@ -2911,6 +2911,101 @@ textarea.settings-area:focus-visible { border-color: var(--accent); outline: non
   to { opacity: 1; transform: translate(-50%, 0); }
 }
 
+/* --- update notice and progress ----------------------------------------- */
+/* A floating notice at the top centre of the window: a published build is
+   worth one line on every screen, not only inside Settings. Fixed, so it
+   never shifts the shell underneath it. */
+.update-banner {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  width: min(560px, calc(100% - var(--s-4)));
+  padding: 10px var(--s-3);
+  border: var(--hairline) solid var(--border-2);
+  border-radius: 10px;
+  background: var(--surface-1);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  animation: updateNoticeIn var(--dur-3) var(--e-dec);
+}
+
+@keyframes updateNoticeIn {
+  from { opacity: 0; transform: translate(-50%, -6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+
+.update-banner-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+
+.update-banner-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-banner-text {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.update-banner-action { flex: none; }
+
+.update-banner-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.update-banner-close:hover { color: var(--text); background: var(--surface-1); }
+.update-banner-close svg { width: 12px; height: 12px; }
+
+.update-bar {
+  height: 4px;
+  margin-top: 10px;
+  border-radius: var(--r-round);
+  background: var(--border-2);
+  overflow: hidden;
+}
+.update-banner .update-bar { margin-top: 0; }
+
+.update-bar-fill {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--dur-3) linear;
+}
+
+/* No length on the wire: the bar sweeps instead of naming a percentage. */
+.update-bar.is-indeterminate .update-bar-fill {
+  width: 40%;
+  animation: updateSweep 1.2s ease-in-out infinite;
+}
+
+@keyframes updateSweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
 /* --- overlay drawer below 1180px ---------------------------------------- */
 .scrim { display: none; }
 
