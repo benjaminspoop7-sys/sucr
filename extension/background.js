@@ -1,19 +1,22 @@
 // Sucr Capture — the add-on's only job is to carry a link to Sucr.
 //
-// It never reads the cookie store, the history or the profile wholesale. Three
-// calls leave this file, all over loopback and all carrying the token the native
-// messaging host handed it: /add (Sucr re-pulls the link), /adopt (the file
-// already finished here) and /import (the browser is paused mid-transfer and
-// its contiguous prefix becomes Sucr's staging file).
+// It never reads the history or the downloads list wholesale. Three calls leave
+// this file, all over loopback and all carrying the token the native messaging
+// host handed it: /add (Sucr re-pulls the link), /adopt (the file already
+// finished here) and /import (the browser is paused mid-transfer and its
+// contiguous prefix becomes Sucr's staging file). Each is preceded by /probe,
+// the app's own pre-flight, so a link Sucr cannot fetch is known before
+// anything is cancelled.
 //
-// One link-scoped exception: an attested stream (a Google Proof-of-Origin URL
-// on googlevideo) only serves its bytes to the client that minted the token, so
-// when the user hands such a row to Sucr the add-on forwards the identity the
-// browser itself used on that request — its User-Agent and any Cookie — so the
-// engine replays them instead of starting cold and stalling. Those values come
-// from observing the request already flying to googlevideo for the file the user
-// chose, are held only briefly, and are never read from the cookie store or sent
-// anywhere but Sucr's loopback /add.
+// One link-scoped identity rides along: what the browser itself sent for the
+// URL being taken — its Cookie header as the browser resolved it (read from the
+// live request first, the cookie store second, including partitioned cookies),
+// its User-Agent and the Referer of the page that asked. A session-gated file
+// (a members-only or signed-in file) is otherwise refused by the app's cold
+// session mirror, which sent the whole download back to the browser and into
+// its Save dialog. It is sent only to Sucr's loopback /probe and /add and is
+// stored by the app per download, not per host. An attested googlevideo stream
+// still prefers the identity observed on its own request, which is fresher.
 
 const HOST = 'app.sucr.capture';
 
@@ -109,6 +112,63 @@ if (api.webRequest && api.webRequest.onBeforeSendHeaders) {
       { urls: ['https://*.googlevideo.com/*'] },
       ['requestHeaders'],
     );
+  }
+}
+
+// --- the exact request ------------------------------------------------------
+//
+// The browser's own request for a link is the most faithful identity there is:
+// the Cookie header as the browser resolved it, the UA it sent and the page's
+// Referer. Gecko hands those over; Chromium 158 hands over no Cookie header at
+// all (measured: a raw all-URLs listener with extraHeaders sees zero headers on
+// a download and no Cookie on an ordinary fetch), so there the cookie store is
+// the identity. A download request is type 'other'; nothing else kept is a file.
+const GEO = typeof browser !== 'undefined';
+const liveHeaders = new Map(); // url -> {ua, cookie, referer, at}
+const LIVE_TTL = 60_000;
+const LIVE_MAX = 200;
+
+if (GEO && api.webRequest && api.webRequest.onBeforeSendHeaders) {
+  const onAny = (d) => {
+    if (d.type !== 'other') return;
+    const pick = (name) =>
+      (d.requestHeaders || []).find((h) => h.name.toLowerCase() === name)?.value;
+    if (liveHeaders.size >= LIVE_MAX) {
+      const oldest = [...liveHeaders.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (oldest) liveHeaders.delete(oldest[0]);
+    }
+    liveHeaders.set(d.url, {
+      ua: pick('user-agent'),
+      cookie: pick('cookie'),
+      referer: pick('referer'),
+      at: Date.now(),
+    });
+  };
+  const filter = { urls: ['http://*/*', 'https://*/*'], types: ['other'] };
+  try {
+    api.webRequest.onBeforeSendHeaders.addListener(onAny, filter, ['requestHeaders', 'extraHeaders']);
+  } catch {
+    api.webRequest.onBeforeSendHeaders.addListener(onAny, filter, ['requestHeaders']);
+  }
+}
+
+function liveFor(url) {
+  const h = liveHeaders.get(url);
+  if (!h) return null;
+  if (Date.now() - h.at > LIVE_TTL) {
+    liveHeaders.delete(url);
+    return null;
+  }
+  return h;
+}
+
+// The live request may land just after onCreated; give it a bounded moment.
+async function waitLive(url, ms) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const h = liveFor(url);
+    if (h || Date.now() >= end) return h;
+    await new Promise((r) => setTimeout(r, 50));
   }
 }
 
@@ -398,7 +458,94 @@ async function sucr_holds(id, bytes) {
   return false;
 }
 
-async function take({ url, filename, referer, tabUrl, ua: pageUa, audioUrl }) {
+// The browser's own identity for one link, in order of fidelity:
+//   1. the exact headers the browser put on its request for that URL,
+//   2. the cookie store, asking a second time for partitioned (CHIPS) cookies
+//      keyed by the page's site, which a plain query hides.
+// This is what lets Sucr fetch a file the page serves only to a signed-in
+// client instead of handing it back to the browser's download machinery.
+const MAX_COOKIE = 24 * 1024; // stays well inside the door's 64 KiB body
+
+// Every cookie the browser would send to this URL, including the partitioned
+// ones it keeps for this top-level site.
+async function browserCookies(url, referer) {
+  const parts = [];
+  try {
+    parts.push(...(await api.cookies.getAll({ url })));
+  } catch { /* no permission for this scheme */ }
+  try {
+    const top = referer ? new URL(referer).origin : new URL(url).origin;
+    // Chromium only; Gecko throws on the unknown key, which the catch absorbs.
+    parts.push(...(await api.cookies.getAll({ url, partitionKey: { topLevelSite: top } })));
+  } catch { /* not partitioned or not Chromium */ }
+  const seen = new Set();
+  const pairs = [];
+  for (const c of parts) {
+    const pair = `${c.name}=${c.value}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    pairs.push(pair);
+  }
+  return pairs.join('; ');
+}
+
+async function identityFor(url, referer, ua) {
+  const live = liveFor(url);
+  if (live && live.cookie) {
+    return {
+      ua: live.ua || ua || (self.navigator && self.navigator.userAgent) || undefined,
+      referer: referer || live.referer || undefined,
+      cookie: live.cookie.length > MAX_COOKIE ? undefined : live.cookie,
+    };
+  }
+  let cookie = await browserCookies(url, referer);
+  if (cookie.length > MAX_COOKIE) cookie = '';
+  return {
+    ua: ua || (self.navigator && self.navigator.userAgent) || undefined,
+    referer: referer || undefined,
+    cookie: cookie || undefined,
+  };
+}
+
+// The fresher of two identities for one link: a ride caught on the live
+// googlevideo request beats the cookie-store snapshot (it carries the exact UA
+// and proof-of-origin cookie that request used).
+function mergeIdentity(ride, idn) {
+  return {
+    ua: (ride && ride.ua) || idn.ua,
+    referer: (ride && ride.referer) || idn.referer,
+    cookie: (ride && ride.cookie) || idn.cookie,
+  };
+}
+
+// Probe with the browser's identity, in three steps that each only run when
+// the one before was refused: the snapshot, then the exact request the browser
+// made for this link (a partitioned cookie or a redirect-assembled header the
+// snapshot misses), then bare — where the app's own stored session has its say.
+// The identity that passed is the one the take replays.
+async function probeLink(url, idn) {
+  const refused = (p) => p.status === 200 && p.body && p.body.ok === false;
+  let probe = await call('/probe', { url, referer: idn.referer, ua: idn.ua, cookie: idn.cookie });
+  if (!refused(probe)) return { probe, idn };
+  // Only Gecko supplies the exact request headers (Chromium hides Cookie from
+  // webRequest); elsewhere this would just burn the wait window.
+  const live = GEO ? await waitLive(url, 800) : null;
+  if (live && live.cookie && live.cookie !== idn.cookie) {
+    const exact = { ua: live.ua || idn.ua, referer: idn.referer || live.referer, cookie: live.cookie };
+    const again = await call('/probe', { url, referer: exact.referer, ua: exact.ua, cookie: exact.cookie });
+    if (!refused(again)) return { probe: again, idn: exact };
+    probe = again;
+  }
+  if (idn.cookie || idn.ua) {
+    const bare = await call('/probe', { url, referer: idn.referer });
+    if (bare.status === 200 && bare.body && bare.body.ok !== false) {
+      return { probe: bare, idn: { referer: idn.referer } };
+    }
+  }
+  return { probe, idn };
+}
+
+async function take({ url, filename, referer, tabUrl, ua: pageUa, audioUrl, cookie: pageCookie }) {
   const ride = rideFor(url);
   // A token minted by the page's own same-origin fetch is coherent with the
   // desktop UA that fetched it, so replay THAT, not the engine's default. Prefer
@@ -410,9 +557,11 @@ async function take({ url, filename, referer, tabUrl, ua: pageUa, audioUrl }) {
     filename: filename || undefined,
     referer: referer || (ride && ride.referer) || tabUrl || undefined,
     // The identity the browser used on this very stream, if we caught it fresh:
-    // the engine replays it so an attested row finishes instead of stalling.
+    // the engine replays it so an attested row finishes instead of stalling. For
+    // any other host this is the browser's own cookie store snapshot for the URL,
+    // so a session-gated file is fetched by Sucr, not by the browser.
     ua,
-    cookie: (ride && ride.cookie) || undefined,
+    cookie: (ride && ride.cookie) || pageCookie || undefined,
     // The sound half of a DASH pair: Sucr fetches it under the same row and
     // publishes one joined file, so no second download ever appears.
     audioUrl: audioUrl || undefined,
@@ -431,11 +580,11 @@ async function take({ url, filename, referer, tabUrl, ua: pageUa, audioUrl }) {
 }
 
 // The chip's route. A link Sucr can fetch itself is taken. A link it cannot —
-// usually a session cookie the browser holds and the app does not — is fetched
-// by the browser instead and the finished file is adopted, because the browser
-// is the one client that already has the page's credentials. A forced take
-// (Ctrl on an archive link) answers to nobody: not the site stand-down, not
-// the probe's browser fallback — Sucr takes the link or the toast says why.
+// a POST-built or blob link whose bytes only the browser's own transfer can
+// produce — is fetched by the browser instead and the finished file is adopted.
+// A forced take (Ctrl on an archive link) answers to nobody: not the site
+// stand-down, not the probe's browser fallback — Sucr takes the link or the
+// toast says why.
 async function offer({ url, filename, referer, tabUrl, tabId, ua, force }) {
   if (!/^https?:/i.test(url || '')) {
     return { ok: false, body: { code: 'scheme', message: 'only http and https links can be captured' } };
@@ -445,16 +594,19 @@ async function offer({ url, filename, referer, tabUrl, tabId, ua, force }) {
   }
   if (force || settings.mode === 'take') {
     if (force) {
-      const out = await take({ url, filename, referer, tabUrl, ua });
+      const idn = mergeIdentity(rideFor(url), await identityFor(url, referer, ua));
+      const out = await take({ url, filename, referer, tabUrl, ua: idn.ua, cookie: idn.cookie });
       if (out.ok) openPanel(tabId, out.body && out.body.id, baseName(filename), null, 'take', out.ride);
       return out;
     }
-    const probe = await call('/probe', { url });
+    // Ask with the browser's own identity, so a session-gated file is not
+    // refused here and bounced back to the browser.
+    const { probe, idn } = await probeLink(url, mergeIdentity(rideFor(url), await identityFor(url, referer, ua)));
     // A probe the app could not answer at all says nothing about the link; only
     // a probe that ran and refused it moves the fetch to the browser.
     const refused = probe.status === 200 && probe.body && probe.body.ok === false;
     if (!refused) {
-      const out = await take({ url, filename, referer, tabUrl, ua });
+      const out = await take({ url, filename, referer, tabUrl, ua: idn.ua, cookie: idn.cookie });
       if (out.ok) openPanel(tabId, out.body && out.body.id, baseName(filename), probe.body && probe.body.totalBytes, 'take', out.ride);
       return out;
     }
@@ -527,7 +679,11 @@ async function fromBrowser({ url, referer, tabId, filename }) {
   openPanel(tabId, null, baseName(filename), null, 'browser');
   const name = safeDownloadName(filename);
   try {
-    id = await api.downloads.download(name ? { url, filename: name, conflictAction: 'uniquify' } : { url, conflictAction: 'uniquify' });
+    // saveAs:false keeps the browser from asking where to put the file, even
+    // with "ask every time" enabled: this leg is a hand-off, not a keep.
+    id = await api.downloads.download(
+      name ? { url, filename: name, conflictAction: 'uniquify', saveAs: false } : { url, conflictAction: 'uniquify', saveAs: false },
+    );
   } catch (e) {
     adoptArmed = null;
     const message = String((e && e.message) || e);
@@ -545,10 +701,12 @@ async function intercept(item, tabId) {
   if (!/^https?:/i.test(url)) return;
 
   if (settings.mode === 'take') {
-    // Ask the app before acting: a link Sucr cannot fetch itself
-    // (a session cookie the browser holds) moves to the browser leg instead
-    // of leaving a failed row and an orphan browser copy.
-    const probe = await call('/probe', { url });
+    // Ask the app before acting: a link Sucr cannot fetch itself moves to the
+    // browser leg instead of leaving a failed row and an orphan browser copy.
+    // Ask with the browser's own identity for this URL (its cookies, User-Agent
+    // and the page's Referer), so a session-gated file is fetched by Sucr here
+    // and never reaches the browser's Save dialog.
+    const { probe, idn } = await probeLink(url, mergeIdentity(rideFor(url), await identityFor(url, item.referrer)));
     // A cold probe takes seconds; attribution may have arrived since onCreated.
     if (tabId == null) {
       const c = clickFor(url);
@@ -561,7 +719,7 @@ async function intercept(item, tabId) {
       watchAdopt(item, tabId);
       return;
     }
-    const out = await take({ url: item.url, filename: baseName(item.filename) || (probe.body && probe.body.filename) || '', referer: item.referrer });
+    const out = await take({ url: item.url, filename: baseName(item.filename) || (probe.body && probe.body.filename) || '', referer: item.referrer, ua: idn.ua, cookie: idn.cookie });
     // Nothing was cancelled until Sucr answered yes. A refusal leaves the
     // browser's own download exactly where it was.
     if (out.ok) {

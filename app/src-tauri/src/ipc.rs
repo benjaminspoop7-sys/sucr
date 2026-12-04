@@ -1157,12 +1157,30 @@ fn download_pause(state: &AppState, id: i64) -> Result<Value, String> {
 /// because a link the user has already unlocked must not stay greyed out.
 /// Nothing is written: no row, no history event, no file.
 pub fn probe_link(db_path: &std::path::Path, url: &str) -> Result<Value, String> {
+    probe_link_as(db_path, url, None, None, None)
+}
+
+/// The capture door's probe: the same pre-flight, but the identity is the one
+/// the browser that watched the link already holds — its cookies for that URL
+/// and the User-Agent/Referer it would send. A session-gated file must not be
+/// refused here only because the app's own session mirror never saw this site.
+/// Absent fields fall back to the stored session, so a plain paste is unchanged.
+pub fn probe_link_as(
+    db_path: &std::path::Path,
+    url: &str,
+    referer: Option<&str>,
+    browser_ua: Option<&str>,
+    browser_cookie: Option<&str>,
+) -> Result<Value, String> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Ok(json!({
             "ok": false, "code": "scheme", "status": Value::Null,
             "message": "only http and https links can be downloaded"
         }));
+    }
+    fn nonempty(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|s| !s.is_empty())
     }
     let host = engine::host_key(url);
     let session = crate::db::session_at(db_path, &host);
@@ -1171,13 +1189,14 @@ pub fn probe_link(db_path: &std::path::Path, url: &str) -> Result<Value, String>
     // this is the answer to "did the request that just failed carry a credential?", which
     // is the only thing the page can turn into "the stored credential was refused".
     let auth = engine::auth::has(&host);
-    let ua = session.as_ref().and_then(|s| s.user_agent.as_deref());
-    let cookie = session.as_ref().map(|s| s.cookie.as_str());
+    let ua = nonempty(browser_ua).or_else(|| session.as_ref().and_then(|s| s.user_agent.as_deref()));
+    let cookie = nonempty(browser_cookie).or_else(|| session.as_ref().map(|s| s.cookie.as_str()));
+    let referer = nonempty(referer);
     // Deliberately shorter than the engine's connect timeout: a link check runs
     // while the user is still typing, and five seconds of silence from a host is
     // already a dead link for this purpose.
     let agent = engine::config_ua(std::time::Duration::from_secs(5), ua).new_agent();
-    match engine::probe(&agent, url, None, cookie) {
+    match engine::probe(&agent, url, referer, cookie) {
         Ok(p) => Ok(json!({
             "ok": true,
             "code": "ok",

@@ -13,9 +13,13 @@
 //! token, because the token only travels over the browser-authenticated
 //! native-messaging port.
 //!
-//! Nothing is read from the browser: no cookie store, no history, no profile.
+//! Nothing is read from the browser profile: no history, no downloads list.
 //! A capture carries the link, the name, the referrer and — for a partial —
-//! a path the user's own browser already wrote.
+//! a path the user's own browser already wrote. The one browser-held value the
+//! add-on may hand over is the identity for the link being taken — the cookies,
+//! User-Agent and Referer that same URL would carry — so a session-gated file
+//! is pulled here instead of falling back to a browser download with a Save
+//! dialog. It is used for that probe and that job only, never stored per host.
 
 use crate::{engine, ipc, AppState};
 use serde_json::{json, Value};
@@ -611,9 +615,25 @@ fn probe(state: &AppState, body: &[u8]) -> Result<(u16, Value), Decline> {
     let spec = body_json(body)?;
     let url = text(&spec, "url").ok_or_else(|| Decline::new("url", "no link to probe"))?;
     check_url(&url)?;
-    // The same one-byte pre-flight the add bar uses, so the add-on's decision
-    // and the app's answer cannot disagree.
-    Ok((200, ipc::probe_link(Path::new(&state.paths.db_path), &url).unwrap_or(Value::Null)))
+    // The identity the asking browser holds for this link: its cookies for that
+    // URL and the UA/Referer it would send. A session-gated file the browser can
+    // already fetch must be taken here rather than fall back to a browser
+    // download the user has to save by hand. Absent fields fall back to the
+    // app's stored session, so a paste behaves exactly as before.
+    let referer = text(&spec, "referer");
+    let ua = text(&spec, "ua");
+    let cookie = text(&spec, "cookie");
+    Ok((
+        200,
+        ipc::probe_link_as(
+            Path::new(&state.paths.db_path),
+            &url,
+            referer.as_deref(),
+            ua.as_deref(),
+            cookie.as_deref(),
+        )
+        .unwrap_or(Value::Null),
+    ))
 }
 
 fn status(state: &AppState, query: &str) -> Result<(u16, Value), Decline> {

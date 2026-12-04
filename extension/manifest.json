@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Sucr Capture",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Hands a page's files to Sucr. Cancels nothing until Sucr has taken the file.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAto3ApuZDb1cDZY3v0j7jbIMpI6cM2K6SCqK4v5uKtPKTmZljweYFn6DyNylfZQR3jEHg+bvy+5ExYuRRSWrvMd6P3nFtNkRsGXRzRsiKKQJDMNUGuwdu5GNe1BCFLQ66Dq0qHjOAW3v2WjfDL5r+hJjNyJ1MNVeB78aH99wrb5jWwyanG+WOAzclm9tKLMeIqkWnJIHVO2UTSBv4dIJbaMEqVEATLUSLBWvqIaVSAS1qnsTl42LzCmy9N8ykiPd4kax8JrmmO3rP6PGVmXXZC3aamwX6oh4DIkgRJUrnOcDHzklZfgiVsEvD2MdHY3pBdmq/QxX4jmgiSW8no7CkgwIDAQAB",
   "permissions": [
     "downloads",
+    "cookies",
     "nativeMessaging",
     "storage",
     "activeTab",
