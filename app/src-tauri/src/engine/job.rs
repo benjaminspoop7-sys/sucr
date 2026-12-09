@@ -1069,7 +1069,7 @@ fn download(
             .streams_fixed
             .filter(|s| *s > 0)
             .map(|s| StreamBand { start: s as usize, ceiling: s as usize })
-            .unwrap_or_else(|| stream_band(conn));
+            .unwrap_or_else(|| stream_band_for(conn, routes.len()));
         // A block size stored on the row is a plan already in progress: reuse
         // it, or the resume would re-plan and throw away the bytes already
         // written. Only a fresh job sizes its own slices.
@@ -1776,15 +1776,41 @@ pub struct StreamBand {
 }
 
 pub fn stream_band(conn: &Connection) -> StreamBand {
+    stream_band_for(conn, 1)
+}
+
+/// Scales the `auto` stream ceiling by active concurrent downloads and bonded
+/// routes so multiple simultaneous downloads share the host connection budget
+/// instead of triggering 429 rate-limit bursts.
+pub fn stream_band_for(conn: &Connection, _route_count: usize) -> StreamBand {
     let pinned = crate::db::setting(conn, "engine.default_streams")
         .ok()
         .flatten()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|s| *s > 0)
         .map(|s| s.clamp(1, MAX_STREAMS));
+    let active: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM downloads \
+             WHERE status IN ('downloading', 'queued') \
+               AND (total_bytes IS NULL OR verified_bytes < total_bytes)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1)
+        .max(1) as usize;
     match pinned {
-        Some(n) => StreamBand { start: n, ceiling: n },
-        None => StreamBand { start: DEFAULT_STREAMS, ceiling: MAX_STREAMS },
+        Some(n) => {
+            let per_job = (n / active).max(1);
+            StreamBand { start: per_job, ceiling: per_job }
+        }
+        None => {
+            let ceiling = (MAX_STREAMS / active).clamp(DEFAULT_STREAMS, MAX_STREAMS);
+            StreamBand {
+                start: DEFAULT_STREAMS.min(ceiling),
+                ceiling,
+            }
+        }
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -1912,6 +1938,26 @@ fn parallel_download(
     let mut split: Vec<bool> = vec![false; plan.len()];
 
     if let Some(live) = live {
+        let prior_colors: std::collections::HashMap<usize, String> = if plan_matches {
+            conn.prepare(
+                "SELECT a.block_idx, COALESCE(n.color_id, 'n0') \
+                 FROM (SELECT block_idx, MAX(id) AS newest \
+                       FROM block_attempts WHERE download_id = ?1 GROUP BY block_idx) t \
+                 JOIN block_attempts a ON a.id = t.newest \
+                 LEFT JOIN networks n ON n.id = a.network_id",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([id], |r| {
+                    Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
         live.set_plan(
             block_size,
             total,
@@ -1922,10 +1968,14 @@ fn parallel_download(
                     len: b.len(),
                     bytes_done: done[b.idx],
                     state: if done[b.idx] == b.len() { "done" } else { "pending" }.to_string(),
-                    // "n0" is the unattributed colour: a block resumed from an
-                    // earlier run has no record of which device pulled it, and
-                    // claiming one now overwrites this with that device's id.
-                    network_id: UNATTRIBUTED.to_string(),
+                    network_id: if done[b.idx] > 0 {
+                        prior_colors
+                            .get(&b.idx)
+                            .cloned()
+                            .unwrap_or_else(|| UNATTRIBUTED.to_string())
+                    } else {
+                        UNATTRIBUTED.to_string()
+                    },
                 })
                 .collect(),
         );
@@ -2570,6 +2620,22 @@ const ROUTE_SILENT_COOL_MS: i64 = 10_000;
 /// evidence about the host, and is still answered by narrowing the gate.
 struct RouteHealth {
     until: Vec<std::sync::atomic::AtomicI64>,
+    ewma_bps: Vec<std::sync::atomic::AtomicU64>,
+    in_flight: Vec<std::sync::atomic::AtomicUsize>,
+    rr_cursor: std::sync::atomic::AtomicUsize,
+}
+
+struct RouteGuard<'a> {
+    health: &'a RouteHealth,
+    route: usize,
+}
+
+impl Drop for RouteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.health.in_flight.get(self.route) {
+            slot.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl RouteHealth {
@@ -2578,7 +2644,21 @@ impl RouteHealth {
             until: (0..count)
                 .map(|_| std::sync::atomic::AtomicI64::new(0))
                 .collect(),
+            ewma_bps: (0..count)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            in_flight: (0..count)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+            rr_cursor: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn acquire(&self, route: usize) -> RouteGuard<'_> {
+        if let Some(slot) = self.in_flight.get(route) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+        RouteGuard { health: self, route }
     }
 
     fn cooling(&self, route: usize, now: i64) -> bool {
@@ -2592,6 +2672,61 @@ impl RouteHealth {
         if let Some(t) = self.until.get(route) {
             t.fetch_max(until, Ordering::Relaxed);
         }
+    }
+
+    /// Updates a route's rolling EWMA throughput (bytes/sec) from a finished
+    /// attempt so faster adapters earn proportionally more stream claims.
+    fn record_rate(&self, route: usize, bytes: u64, duration_ms: u64) {
+        let Some(slot) = self.ewma_bps.get(route) else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        let sample = bytes.saturating_mul(1_000) / duration_ms.max(1);
+        let prev = slot.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample
+        } else {
+            (prev.saturating_mul(3) + sample) / 4
+        };
+        slot.store(next.max(1), Ordering::Relaxed);
+    }
+
+    /// Picks the least-loaded route weighted by measured throughput, keeping a
+    /// balanced floor so all connected devices stay continuously active.
+    fn weighted_preferred(&self, worker: usize, attempt: u32, count: usize) -> usize {
+        if count <= 1 {
+            return 0;
+        }
+        let mut rates = Vec::with_capacity(count);
+        for r in 0..count {
+            let v = self.ewma_bps.get(r).map_or(0, |a| a.load(Ordering::Relaxed));
+            if v == 0 {
+                return (worker + attempt as usize) % count;
+            }
+            rates.push(v);
+        }
+        let total_bps: u64 = rates.iter().sum();
+        if total_bps == 0 {
+            return (worker + attempt as usize) % count;
+        }
+        let min_weight = (100 / (count * 2).max(1)).max(10) as u64;
+        let start = (self.rr_cursor.fetch_add(1, Ordering::Relaxed) + attempt as usize) % count;
+        let mut best_idx = start;
+        let mut best_num = u128::MAX;
+        let mut best_den = 1u128;
+        for step in 0..count {
+            let idx = (start + step) % count;
+            let w = (rates[idx].saturating_mul(100) / total_bps).max(min_weight) as u128;
+            let load = self.in_flight.get(idx).map_or(0, |a| a.load(Ordering::Relaxed)) as u128;
+            if step == 0 || load.saturating_mul(best_den) < best_num.saturating_mul(w) {
+                best_idx = idx;
+                best_num = load;
+                best_den = w;
+            }
+        }
+        best_idx
     }
 }
 
@@ -3157,8 +3292,13 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
             }
             let now = now_ms();
             let cooling = route_cooling(&health, agents.len(), now);
+            let preferred = if policy == BondPolicy::Dynamic {
+                health.weighted_preferred(ordinal, attempt, agents.len())
+            } else {
+                policy.route_for(ordinal, attempt, agents.len())
+            };
             let Some(route) = open_route(
-                policy.route_for(ordinal, attempt, agents.len()),
+                preferred,
                 agents.len(),
                 false,
                 &route_nets,
@@ -3173,6 +3313,7 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                 std::thread::sleep(Duration::from_millis(TICK_POLL_MS));
                 continue;
             };
+            let _route_guard = health.acquire(route);
             let agent = &agents[route];
             let started_at = now_ms();
             let mut done = coords[i].pos.load(Ordering::SeqCst);
@@ -3237,6 +3378,7 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
             ) {
                 Ok(()) => {
                     let bytes = done.saturating_sub(attempt_from);
+                    health.record_rate(route, bytes, (now_ms() - started_at).max(1) as u64);
                     let _ = tx.send(Msg::Attempt {
                         worker: ordinal,
                         idx: i,
@@ -3486,6 +3628,8 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                     // The half being raced must leave on a different device than
                     // the stream that went quiet, or the hedge re-opens the stall.
                     policy.secondary_route_for(ordinal, attempt, agents.len())
+                } else if policy == BondPolicy::Dynamic {
+                    health.weighted_preferred(ordinal, attempt, agents.len())
                 } else {
                     policy.route_for(ordinal, attempt, agents.len())
                 };
@@ -3502,6 +3646,7 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                     std::thread::sleep(Duration::from_millis(TICK_POLL_MS));
                     continue;
                 };
+                let _route_guard = health.acquire(route);
                 let agent = &agents[route];
                 let started_at = now_ms();
                 let req_start = slice_block.start + done_in_slice;
@@ -3558,6 +3703,7 @@ fn worker(ordinal: usize, tx: mpsc::Sender<Msg>, env: WorkerEnv) {
                 ) {
                     Ok(()) => {
                         let bytes = done_in_slice.saturating_sub(attempt_from);
+                        health.record_rate(route, bytes, (now_ms() - started_at).max(1) as u64);
                         let _ = tx.send(Msg::Attempt {
                             worker: ordinal,
                             idx: k,

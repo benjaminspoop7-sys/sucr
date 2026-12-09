@@ -76,6 +76,7 @@ pub fn classify(if_type: u32, description: &str, virtual_: bool) -> Kind {
             // anywhere else. Windows spells it "Remote NDIS ...", so match the
             // separate word rather than the joined "rndis".
             if desc.contains("ndis")
+                || desc.contains("usbncm")
                 || desc.contains("usb") && desc.contains("ethernet")
                 || desc.contains("tether")
                 || desc.contains("mobile")
@@ -352,6 +353,7 @@ mod tests {
             Kind::Usb
         );
         assert_eq!(classify(IF_TYPE_ETHERNET_CSMACD, "USB Ethernet 5", false), Kind::Usb);
+        assert_eq!(classify(IF_TYPE_ETHERNET_CSMACD, "UsbNcm Host Device #2", false), Kind::Usb);
     }
 
     #[test]

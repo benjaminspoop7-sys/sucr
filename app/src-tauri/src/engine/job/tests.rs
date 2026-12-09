@@ -4179,3 +4179,25 @@ fn external_speed_benchmark() {
         })
     );
 }
+
+#[test]
+fn weighted_route_prefers_faster_adapter_with_floor() {
+    let health = super::RouteHealth::new(2);
+    // Before both routes have samples, falls back to worker parity.
+    health.record_rate(1, 2_000_000, 1_000);
+    assert_eq!(health.weighted_preferred(0, 0, 2), 0);
+    assert_eq!(health.weighted_preferred(1, 0, 2), 1);
+
+    // Route 1 is ~4x faster than route 0; weighted least-inflight gives
+    // route 1 more active streams while keeping route 0's floor active.
+    health.record_rate(0, 500_000, 1_000);
+    let mut guards = Vec::new();
+    let mut counts = [0usize; 2];
+    for i in 0..20 {
+        let r = health.weighted_preferred(i, 0, 2);
+        counts[r] += 1;
+        guards.push(health.acquire(r));
+    }
+    assert!(counts[1] > counts[0], "faster route should get more streams: {counts:?}");
+    assert!(counts[0] >= 4, "slower route should keep its floor: {counts:?}");
+}

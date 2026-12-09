@@ -25,7 +25,7 @@ use ureq::{Agent, ResponseExt};
 
 pub const DEFAULT_BLOCK: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_STREAMS: usize = 8;
-pub const MAX_STREAMS: usize = 32;
+pub const MAX_STREAMS: usize = 64;
 /// How far a plan may be narrowed to reach the requested stream count. Below
 /// 1 MiB a slice spends more of its life in `Range` setup than in bytes, so a
 /// smaller worker count is the honest answer rather than a burst of tiny

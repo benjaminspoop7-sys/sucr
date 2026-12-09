@@ -116,6 +116,9 @@
         <path d="M21 12a9 9 0 11-2.64-6.36L21 8"/>
         <polyline points="21 3 21 8 16 8"/>
       </symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="9 6 15 12 9 18"/>
+      </symbol>
     </defs>
   </svg>
 
@@ -134,6 +137,34 @@
       <svg aria-hidden="true"><use href="#i-plus"/></svg>
       <span>New link</span>
     </button>
+
+    <div class="update-pill" id="update-band" role="status" aria-live="polite" data-phase="available" hidden>
+      <span class="update-icon" id="update-icon" aria-hidden="true">
+        <svg><use id="update-icon-use" href="#i-download"/></svg>
+      </span>
+      <button class="update-copy" type="button" id="update-banner-action">
+        <span class="update-copy-stack">
+          <span class="update-label" id="update-banner-text"></span>
+          <span class="update-progress-row" id="update-banner-progress" hidden>
+            <span class="update-bar" id="update-banner-bar">
+              <span class="update-bar-fill" id="update-banner-fill"></span>
+            </span>
+            <span class="update-banner-meta" id="update-banner-meta"></span>
+          </span>
+        </span>
+        <span class="update-chevron" id="update-chevron" aria-hidden="true">
+          <svg><use href="#i-chevron"/></svg>
+        </span>
+      </button>
+      <span class="update-pill-eta" id="update-banner-eta" hidden>
+        <svg aria-hidden="true"><use href="#i-clock"/></svg>
+        <span id="update-banner-eta-text"></span>
+      </span>
+      <button class="update-banner-close" type="button" id="update-banner-close"
+              aria-label="Dismiss the update notice">
+        <svg aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
 
     <div class="theme-seg" role="group" aria-label="Theme">
       <button type="button" data-theme-pref="system" aria-pressed="true" title="Follow Windows">
@@ -163,24 +194,6 @@
       <span>Inspector</span>
     </button>
   </header>
-
-  <div class="update-band" id="update-band" hidden>
-    <div class="update-banner" id="update-banner" role="status">
-      <svg class="update-banner-icon" aria-hidden="true"><use href="#i-download"/></svg>
-      <p class="update-banner-text" id="update-banner-text"></p>
-      <span class="update-banner-progress" id="update-banner-progress" hidden>
-        <span class="update-bar" id="update-banner-bar">
-          <span class="update-bar-fill" id="update-banner-fill"></span>
-        </span>
-        <span class="update-banner-meta" id="update-banner-meta"></span>
-      </span>
-      <button class="ghost update-banner-action" type="button" id="update-banner-action"></button>
-      <button class="update-banner-close" type="button" id="update-banner-close"
-              aria-label="Dismiss the update notice">
-        <svg aria-hidden="true"><use href="#i-close"/></svg>
-      </button>
-    </div>
-  </div>
 
   <div class="shell">
     <nav class="rail" aria-label="Sections">
@@ -400,7 +413,7 @@
               <div class="settings-row">
                 <div class="settings-meta">
                   <h4>Default parallel streams</h4>
-                  <p>Concurrent HTTP connections per task. Auto opens 8 and, once a second, dares one more: the next second must bring at least half of what an average stream is already carrying, so the extra connection has to earn its share rather than merely answer. Up to 32; a refusal drops the ceiling below the width the host objected to and a quiet minute gives one step back. A number is a promise — the job never opens more than that.</p>
+                  <p>Concurrent HTTP connections per task. Auto opens 8 and, once a second, dares one more: the next second must bring at least half of what an average stream is already carrying, so the extra connection has to earn its share rather than merely answer. Up to 64; a refusal drops the ceiling below the width the host objected to and a quiet minute gives one step back. A number is a promise — the job never opens more than that.</p>
                 </div>
                 <div class="seg-control" data-set="engine.default_streams">
                   <button type="button" data-val="auto">Auto</button>
@@ -409,6 +422,7 @@
                   <button type="button" data-val="8">8</button>
                   <button type="button" data-val="16">16</button>
                   <button type="button" data-val="32">32</button>
+                  <button type="button" data-val="64">64</button>
                 </div>
               </div>
               <div class="settings-row">
@@ -718,6 +732,16 @@
                   <button type="button" data-val="true">Minimize</button>
                   <button type="button" data-val="false">Quit</button>
                 </div>
+              </div>
+              <div class="settings-row">
+                <div class="settings-meta">
+                  <h4>Auto-start with Windows</h4>
+                  <p>Launch Sucr quietly in the notification area when you sign in.</p>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" data-toggle="system.autostart" aria-label="Auto-start with Windows">
+                  <span aria-hidden="true"></span>
+                </label>
               </div>
             </div>
           </section>
@@ -1342,6 +1366,17 @@
               </div>
               <label class="toggle-switch">
                 <input type="checkbox" id="wizard-sound-complete" checked>
+                <span aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="wizard-setting-row">
+              <div class="wizard-setting-label">
+                <strong>Auto-start with Windows</strong>
+                <span>Launch quietly in the tray when you sign in</span>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="wizard-autostart">
                 <span aria-hidden="true"></span>
               </label>
             </div>

@@ -481,7 +481,7 @@ fn watch_network_changes(app: &mut tauri::App) {
             // started or ended on a thread this one never sees cannot leave the
             // machine's sleep state out of step with its transfers.
             state.engine.refresh_keep_awake();
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
     });
 }
@@ -579,6 +579,14 @@ pub fn run() {
         .unwrap_or(true);
     debug_log::switch(&paths.logs_dir, debug_on);
     debug_log::install_hook();
+    if !smoke
+        && db::setting(&conn, "system.autostart")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true")
+    {
+        let _ = ipc::apply_autostart(true);
+    }
     debug_log::write(
         "INFO",
         &format!(

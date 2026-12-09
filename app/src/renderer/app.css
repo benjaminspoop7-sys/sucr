@@ -2911,101 +2911,157 @@ textarea.settings-area:focus-visible { border-color: var(--accent); outline: non
 }
 
 /* --- update notice and progress ----------------------------------------- */
-/* The notice belongs to the page, not above it: a band under the titlebar
-   with one rounded box at the window's centre. In flow, so it pushes the
-   shell down instead of covering whatever sits at the top of it. */
-.update-band {
+/* The updater lives in the title bar beside New link: one accent-ringed
+   capsule — icon disc, a sentence that names the state, and the progress
+   track as a second line while a transfer runs. */
+.update-pill {
   flex: none;
   display: flex;
-  justify-content: center;
-  padding: 8px var(--s-4) 0;
-}
-
-.update-banner {
-  display: flex;
   align-items: center;
-  gap: 8px;
-  width: max-content;
-  max-width: 100%;
-  padding: 4px 5px 4px 12px;
-  border: var(--hairline) solid var(--border-2);
-  border-radius: 10px;
+  gap: 9px;
+  height: 34px;
+  max-width: 440px;
+  padding: 0 5px 0 8px;
+  border: var(--hairline) solid var(--accent);
+  border-radius: 11px;
   background: var(--surface-1);
   animation: updateNoticeIn var(--dur-3) var(--e-dec);
 }
 
 @keyframes updateNoticeIn {
-  from { opacity: 0; transform: translateY(-4px); }
+  from { opacity: 0; transform: translateY(-3px); }
   to { opacity: 1; transform: none; }
 }
 
-.update-banner-icon {
+.update-pill:not([data-phase="downloading"]):hover { background: var(--hover); }
+
+.update-icon {
   flex: none;
-  width: 14px;
-  height: 14px;
-  color: var(--accent);
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-text);
+}
+.update-icon svg { width: 12px; height: 12px; }
+
+/* A transfer in flight: the disc becomes a ring, the one animation here. */
+.update-pill[data-phase="downloading"] .update-icon {
+  width: 18px;
+  height: 18px;
+  margin: 0 1px;
+  background: none;
+  border: 2px solid var(--border-2);
+  border-top-color: var(--accent);
+  border-right-color: var(--accent);
+  animation: updateSpin 0.9s linear infinite;
+}
+.update-pill[data-phase="downloading"] .update-icon svg { display: none; }
+
+@keyframes updateSpin {
+  to { transform: rotate(360deg); }
 }
 
-.update-banner-text {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 500;
+.update-copy {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
   color: var(--text);
-  white-space: nowrap;
+  cursor: pointer;
+  text-align: left;
+}
+.update-copy:disabled { cursor: default; }
+.update-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.update-copy-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.update-label {
+  max-width: 100%;
   overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
   text-overflow: ellipsis;
 }
 
-.update-banner-progress {
+.update-chevron {
   flex: none;
-  display: inline-flex;
+  display: grid;
+  place-items: center;
+  margin-left: auto;
+  color: var(--text-2);
+  transition: transform var(--dur-2) var(--e-std);
+}
+.update-chevron svg { width: 13px; height: 13px; }
+.update-pill:hover .update-chevron { transform: translateX(1px); }
+.update-pill[data-phase="downloading"] .update-chevron { display: none; }
+
+.update-progress-row {
+  display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.update-banner .update-bar {
-  width: 110px;
-  margin: 0;
+  width: 100%;
 }
 
 .update-banner-meta {
   font-size: 11px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--text-3);
+  color: var(--text);
   white-space: nowrap;
 }
 
-.update-banner-action {
+.update-pill-eta {
   flex: none;
-  padding: 4px 10px;
-  min-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
 }
+.update-pill-eta svg { width: 12px; height: 12px; }
 
 .update-banner-close {
   flex: none;
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 50%;
   background: none;
   color: var(--text-3);
   cursor: pointer;
 }
-.update-banner-close:hover { color: var(--text); background: var(--surface-1); }
-.update-banner-close svg { width: 12px; height: 12px; }
+.update-banner-close:hover { color: var(--text); background: var(--hover); }
+.update-banner-close svg { width: 11px; height: 11px; }
 
 .update-bar {
-  height: 4px;
-  margin-top: 10px;
+  height: 5px;
   border-radius: var(--r-round);
   background: var(--border-2);
   overflow: hidden;
 }
-.update-banner .update-bar { margin-top: 0; }
+.update-pill .update-bar { width: 88px; flex: none; }
 
 .update-bar-fill {
   width: 0;

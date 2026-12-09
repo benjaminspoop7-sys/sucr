@@ -913,10 +913,10 @@ const NET_COLOR_SLOTS: u32 = 6;
 /// history pointing at that colour.
 fn next_color(conn: &Connection) -> Result<String, String> {
     let mut stmt = conn
-        .prepare("SELECT color_id FROM networks WHERE color_id IS NOT NULL")
+        .prepare("SELECT id, color_id FROM networks WHERE color_id IS NOT NULL")
         .map_err(|e| format!("read colours: {e}"))?;
-    let taken: Vec<String> = stmt
-        .query_map([], |r| r.get(0))
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| format!("read colours: {e}"))?
         .filter_map(Result::ok)
         .collect();
@@ -924,20 +924,30 @@ fn next_color(conn: &Connection) -> Result<String, String> {
 
     for i in 1..=NET_COLOR_SLOTS {
         let candidate = format!("n{i}");
-        if !taken.iter().any(|held| held == &candidate) {
+        if !rows.iter().any(|(_, held)| held == &candidate) {
             return Ok(candidate);
         }
     }
-    conn.query_row(
-        "SELECT n.color_id FROM networks n \
-         WHERE n.color_id IS NOT NULL \
-           AND NOT EXISTS (SELECT 1 FROM block_attempts a WHERE a.network_id = n.id) \
-           AND NOT EXISTS (SELECT 1 FROM net_usage u WHERE u.network_id = n.id) \
-         ORDER BY n.id LIMIT 1",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .map_err(|e| format!("reclaim colour: {e}"))
+    // All palette slots have been used at least once; pick the slot with the
+    // fewest holders (breaking ties by oldest last-seen row) so new adapters
+    // cycle through distinct colours instead of piling onto one slot.
+    let best = (1..=NET_COLOR_SLOTS)
+        .map(|i| {
+            let candidate = format!("n{i}");
+            let mut count = 0usize;
+            let mut max_id = 0i64;
+            for (id, held) in &rows {
+                if held == &candidate {
+                    count += 1;
+                    max_id = max_id.max(*id);
+                }
+            }
+            (count, max_id, candidate)
+        })
+        .min_by_key(|(count, max_id, _)| (*count, *max_id))
+        .map(|(_, _, c)| c)
+        .unwrap_or_else(|| "n1".to_string());
+    Ok(best)
 }
 
 /// Gives every row its own stripe, once, at boot.
@@ -1020,13 +1030,28 @@ pub fn note_network(
 ) -> Result<NetworkPrefs, String> {
     let existing: Option<i64> = conn
         .query_row("SELECT id FROM networks WHERE mac_hint = ?1", [hint], |r| r.get(0))
-        .ok();
+        .ok()
+        .or_else(|| {
+            // USB tethers rotate their MAC on reconnect and tunnels rotate their
+            // ifindex, so match by (kind, display_name) to avoid creating a new
+            // route row on every plug/toggle.
+            if kind == "usb" || (kind == "tunnel" && hint.starts_with("ifindex:")) {
+                conn.query_row(
+                    "SELECT id FROM networks WHERE kind = ?1 AND display_name = ?2 ORDER BY id DESC LIMIT 1",
+                    rusqlite::params![kind, display_name],
+                    |r| r.get(0),
+                )
+                .ok()
+            } else {
+                None
+            }
+        });
 
     match existing {
         Some(id) => {
             conn.execute(
-                "UPDATE networks SET display_name = ?1, kind = ?2 WHERE id = ?3",
-                rusqlite::params![display_name, kind, id],
+                "UPDATE networks SET mac_hint = ?1, display_name = ?2, kind = ?3 WHERE id = ?4",
+                rusqlite::params![hint, display_name, kind, id],
             )
             .map_err(|e| format!("refresh network: {e}"))?;
         }
@@ -2212,6 +2237,51 @@ mod tests {
             !format!("{listed:?}").contains("s3cret"),
             "no read the page gets may carry the secret"
         );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn usb_tether_random_mac_reuses_existing_route_row() {
+        let path = temp_db("usb-mac-reuse");
+        let conn = open(&path).unwrap();
+
+        let first = note_network(&conn, "56:FE:A2:DD:0C:F4", "Ethernet 3", "usb", true).unwrap();
+        set_network_enabled(&conn, first.id, false).unwrap();
+
+        // Reconnect with a new randomized MAC on the same USB interface name.
+        let second = note_network(&conn, "4A:FE:92:AA:18:C8", "Ethernet 3", "usb", true).unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.color_id, first.color_id);
+        assert!(!second.enabled);
+
+        // A second distinct USB tether still gets its own row.
+        let other = note_network(&conn, "16:5E:62:2C:58:FA", "Ethernet 4", "usb", true).unwrap();
+        assert_ne!(other.id, first.id);
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM networks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn new_connections_cycle_distinct_colors_past_palette_size() {
+        let path = temp_db("distinct-colors");
+        let conn = open(&path).unwrap();
+        for i in 1..=6 {
+            let n = note_network(&conn, &format!("00:00:00:00:00:{i:02}"), &format!("Eth {i}"), "ethernet", true).unwrap();
+            assert_eq!(n.color_id, format!("n{i}"));
+        }
+        let seventh = note_network(&conn, "00:00:00:00:00:07", "Eth 7", "ethernet", true).unwrap();
+        let eighth = note_network(&conn, "00:00:00:00:00:08", "Eth 8", "ethernet", true).unwrap();
+        assert_eq!(seventh.color_id, "n1");
+        assert_eq!(eighth.color_id, "n2");
+        assert_ne!(seventh.color_id, eighth.color_id);
+
         drop(conn);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

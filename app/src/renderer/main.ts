@@ -177,6 +177,7 @@ const SETTING_DEFAULTS: Record<string, string> = {
   'ui.motion': 'full',
   'ui.sound_on_complete': 'true',
   'ui.close_to_tray': 'true',
+  'system.autostart': 'false',
   'system.debug_log': 'true',
 };
 
@@ -519,9 +520,9 @@ function visibleDownloads(): Download[] {
  *  Refresh is event-driven, so dt between samples varies (150 ms at full
  *  speed, seconds while stalled). An EMA over that dt made the number jitter
  *  with the event spacing instead of the transfer; this keeps a short history
- *  per download and always divides by the real 1 s window, so a stall shows 0
- *  and a steady host shows a steady number. */
-const SPEED_WINDOW_MS = 1_000;
+ *  per download and always divides by the real 3 s window, so a stall shows 0
+ *  and a steady host shows a steady number without amplifying 150 ms flush bursts. */
+const SPEED_WINDOW_MS = 3_000;
 type RateSample = { bytes: number; ts: number };
 const rates = new Map<number, { history: RateSample[]; bps: number }>();
 
@@ -581,6 +582,12 @@ function tpPush(series: TpPoint[], now: number, v: number): void {
 
 function tpTick(): void {
   const now = Date.now();
+  if (library.some((d) => d.status === 'downloading')) {
+    totals = sampleAll();
+    summaryEl.textContent = `${totals.active} active · ${formatRate(totals.bps)}`;
+    renderNicDeck();
+    renderRows();
+  }
   tpPush(tpTotal, now, totals.bps);
   const live = new Set<number>();
   for (const d of library) {
@@ -873,7 +880,7 @@ interface RouteRow {
   rate: number | null;
 }
 
-const RATE_WINDOW_MS = 2000;
+const RATE_WINDOW_MS = 4000;
 
 /** A span shorter than this is two ticks and reads as noise, so the deck shows
  *  a dash until the window is old enough to divide by. */
@@ -4682,10 +4689,7 @@ let netReadAt = 0;
    moving, the deck re-reads on a five-second floor — the same cadence the Rust
    watcher keeps its own mirror on. */
 function maybeRefreshNetworks(): void {
-  const deckOpen =
-    networksViewEl.hidden === false || $<HTMLElement>('#nic-modal-backdrop')?.hidden === false;
-  if (!deckOpen) return;
-  if (Date.now() - netReadAt < 5000) return;
+  if (Date.now() - netReadAt < 2000) return;
   void refreshNetworks();
 }
 
@@ -6192,6 +6196,9 @@ function openSetupWizard(): void {
   const soundCheck = $<HTMLInputElement>('#wizard-sound-complete');
   if (soundCheck) soundCheck.checked = settingOn('ui.sound_on_complete');
 
+  const autostartCheck = $<HTMLInputElement>('#wizard-autostart');
+  if (autostartCheck) autostartCheck.checked = setting('system.autostart') === 'true';
+
   renderWizardStep(1);
   modal.hidden = false;
   requestAnimationFrame(() => {
@@ -6240,6 +6247,9 @@ async function saveWizardSettings(): Promise<void> {
 
   const soundOn = $<HTMLInputElement>('#wizard-sound-complete')?.checked ?? true;
   await saveSetting('ui.sound_on_complete', String(soundOn)).catch(reportSettingError);
+
+  const autostartOn = $<HTMLInputElement>('#wizard-autostart')?.checked ?? false;
+  await saveSetting('system.autostart', String(autostartOn)).catch(reportSettingError);
 
   await saveSetting('system.setup_completed', 'true').catch(reportSettingError);
   showToast(`Setup complete! Downloads configured to ${folder}`);

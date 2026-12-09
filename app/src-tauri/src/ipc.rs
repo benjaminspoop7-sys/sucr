@@ -1286,7 +1286,7 @@ fn app_set_speed_limit(state: &AppState, cap: Option<i64>) -> Result<Value, Stri
 /// The proxy trio and its Settings row shipped together, in the same slice: the
 /// engine reads these keys the moment they are legal, and the row is the only
 /// place a user can see what the engine then answered.
-const SETTING_KEYS: [&str; 26] = [
+const SETTING_KEYS: [&str; 27] = [
     "engine.max_active_downloads",
     "engine.default_streams",
     "global_speed_limit",
@@ -1310,6 +1310,7 @@ const SETTING_KEYS: [&str; 26] = [
     "ui.motion",
     "ui.sound_on_complete",
     "ui.close_to_tray",
+    "system.autostart",
     "system.setup_completed",
     "system.debug_log",
     "update.feed_url",
@@ -1352,6 +1353,9 @@ fn settings_set(
         crate::db::set_setting(&db, key, value.as_deref())?;
     }
     match key {
+        "system.autostart" => {
+            apply_autostart(value.as_deref() == Some("true"))?;
+        }
         "global_speed_limit" => {
             let cap = value
                 .as_deref()
@@ -1399,6 +1403,69 @@ fn settings_set(
         _ => {}
     }
     Ok(Value::Null)
+}
+
+pub(crate) fn apply_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+            REG_SZ,
+        };
+        const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        let value_name = if cfg!(debug_assertions) {
+            "Sucr Dev"
+        } else {
+            "Sucr"
+        };
+        let mut handle = HKEY::default();
+        let created = unsafe {
+            RegCreateKeyW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), &mut handle)
+        };
+        if created.0 != 0 {
+            return Err(format!("open startup registry key failed: {}", created.0));
+        }
+        let result = if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("resolve exe: {e}"))?;
+            let cmd = format!("\"{}\" --background", exe.display());
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = unsafe {
+                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
+            };
+            let set = unsafe {
+                RegSetValueExW(
+                    handle,
+                    &HSTRING::from(value_name),
+                    None,
+                    REG_SZ,
+                    Some(bytes),
+                )
+            };
+            if set.0 != 0 {
+                Err(format!("write startup registry value failed: {}", set.0))
+            } else {
+                Ok(())
+            }
+        } else {
+            let del = unsafe { RegDeleteValueW(handle, &HSTRING::from(value_name)) };
+            // 2 = ERROR_FILE_NOT_FOUND: already absent.
+            if del.0 == 0 || del.0 == 2 {
+                Ok(())
+            } else {
+                Err(format!("remove startup registry value failed: {}", del.0))
+            }
+        };
+        unsafe {
+            let _ = RegCloseKey(handle);
+        }
+        return result;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
 }
 
 /// Every pasted browser session, oldest first.
@@ -1638,7 +1705,7 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
         },
         // `auto` hands the width to the ramp; a number is a promise to the host
         // and the job starts and stops there.
-        "engine.default_streams" => one_of(&["auto", "1", "4", "8", "16", "32"]),
+        "engine.default_streams" => one_of(&["auto", "1", "4", "8", "16", "32", "64"]),
         "global_speed_limit" => match value.parse::<u64>() {
             Ok(n) if n > 0 => Ok(()),
             _ => Err(format!("{key} expects whole bytes per second")),
@@ -1649,6 +1716,7 @@ fn validate_setting(key: &str, value: &str) -> Result<(), String> {
         | "network.metered_guard"
         | "ui.sound_on_complete"
         | "ui.close_to_tray"
+        | "system.autostart"
         | "engine.window_enabled"
         // "false" is a legitimate write: it puts a profile back into first-run
         // without anyone having to delete the database.
@@ -2716,6 +2784,10 @@ mod tests {
     #[test]
     fn the_first_run_flag_is_a_setting_and_still_validated() {
         assert!(SETTING_KEYS.contains(&"system.setup_completed"));
+        assert!(SETTING_KEYS.contains(&"system.autostart"));
+        assert!(validate_setting("system.autostart", "true").is_ok());
+        assert!(validate_setting("system.autostart", "false").is_ok());
+        assert!(validate_setting("system.autostart", "yes").is_err());
         assert!(validate_setting("system.setup_completed", "true").is_ok());
         assert!(validate_setting("system.setup_completed", "false").is_ok());
         assert!(validate_setting("system.setup_completed", "yes").is_err());
@@ -2836,8 +2908,13 @@ mod tests {
     ///
     /// One test owns the mirror for its whole body: `via` reads a process-wide
     /// state, so a second test writing it in parallel would show up as a race.
+    static PROXY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_stored_proxy_reaches_the_engine_mirror_and_the_page() {
+        let _proxy_guard = PROXY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (dir, state) = scratch_state("proxy-mirror");
 
         {
@@ -2872,6 +2949,9 @@ mod tests {
     /// secret on the page, stranded when the URL moves, and gone when forgotten.
     #[test]
     fn a_proxy_credential_is_keyed_to_its_proxy_and_never_echoed() {
+        let _proxy_guard = PROXY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (dir, state) = scratch_state("proxy-credential");
 
         // Nothing to key to before a proxy exists, and the answer is the instruction.
