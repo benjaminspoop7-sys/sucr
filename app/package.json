@@ -1,7 +1,7 @@
 {
   "name": "sucr",
   "productName": "Sucr",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "license": "MIT",
   "description": "Sucr — the download manager that shows you the work",
